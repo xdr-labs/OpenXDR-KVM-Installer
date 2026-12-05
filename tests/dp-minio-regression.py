@@ -10,13 +10,16 @@ def bash(code):
     return subprocess.run(["bash","-c","set -euo pipefail\n"+code],text=True,capture_output=True,check=True,timeout=15).stdout
 helpers=fn("dp_minio_settings_valid")+fn("dp_minio_policy")
 bash(helpers+r'''
-dp_minio_settings_valid 192.168.122.1 https stellar-backup us-east-1
+dp_minio_settings_valid 192.168.122.1 http stellar-backup us-east-1
 dp_minio_settings_valid 10.20.7.98 http stellar-backup us-east-1
+for scheme in https ftp ""; do
+    if dp_minio_settings_valid 10.20.7.98 "$scheme" stellar-backup us-east-1; then exit 1; fi
+done
 for ip in 0.0.0.0 8.8.8.8 127.0.0.1 192.168.122.256; do
-    if dp_minio_settings_valid "$ip" https stellar-backup us-east-1; then exit 1; fi
+    if dp_minio_settings_valid "$ip" http stellar-backup us-east-1; then exit 1; fi
 done
 for b in 'Abc' 'ab' 'a/b' 'x;touch' 'foo*' 'foo..bar'; do
-    if dp_minio_settings_valid 10.20.7.98 https "$b" us-east-1; then exit 1; fi
+    if dp_minio_settings_valid 10.20.7.98 http "$b" us-east-1; then exit 1; fi
 done
 ''')
 policy=json.loads(bash(helpers+"\ndp_minio_policy stellar-backup"))
@@ -27,7 +30,7 @@ mock=r'''
 DRY_RUN=1
 ip() { echo '2: virbr0 inet 192.168.122.1/24'; }
 whiptail_inputbox() { printf '%s\n' "$3"; }
-whiptail() { echo https >&2; }
+whiptail() { echo "UNEXPECTED TRANSPORT MENU" >&2; exit 98; }
 whiptail_msgbox() { :; }
 whiptail_yesno() { return 0; }
 dp_minio_install() { echo 'UNEXPECTED INSTALL' >&2; exit 99; }
@@ -39,9 +42,27 @@ whiptail_inputbox() { return 1; }
 rc=0; step_14_configure_minio_backup || rc=$?
 [[ "$rc" == 2 ]]
 ''')
+bash(helpers+fn("step_14_configure_minio_backup")+mock+r'''
+whiptail_yesno() { [[ "$1" != "STEP 14 - HTTP WARNING" ]]; }
+rc=0; step_14_configure_minio_backup || rc=$?
+[[ "$rc" == 2 ]]
+''')
+assert "SUCCESS_COMMAND_SHOWN" in bash(helpers+fn("step_14_configure_minio_backup")+mock+r'''
+DRY_RUN=0
+whiptail_msgbox() {
+    if [[ "$1" == "STEP 14 - MinIO ready" ]]; then
+        [[ "$2" == *"cat /etc/xdr-minio/connection.txt"* ]] || exit 97
+        echo "SUCCESS_COMMAND_SHOWN"
+    fi
+}
+dp_minio_install() {
+    [[ "$#" == 4 && "$1" == 192.168.122.1 && "$2" == stellar-backup && "$3" == us-east-1 && "$4" == /root/xdr-installer/minio-artifacts ]]
+}
+step_14_configure_minio_backup
+''')
 assert not re.search(r"nfs",s,re.I)
 assert '"14_configure_minio_backup"' in s
-assert 'dp_minio_install "$ip" "$scheme" "$bucket" "$region" "$stage"' in s
+assert 'dp_minio_install "$ip" "$bucket" "$region" "$stage"' in s
 assert "127.0.0.1:9001" in s and "MINIO_BROWSER=off" in s
 # Data root and default bucket share the same memorable name.
 assert "/stellarcyber-minio" not in s
@@ -52,6 +73,13 @@ assert "--certs-dir /opt/xdr-minio/certs /stellar-backup" in s
 assert "/stellar-backup" in fn("dp_minio_validation")
 assert "Data: /stellar-backup" in fn("step_14_configure_minio_backup")
 assert " stellar-backup)" in fn("step_14_configure_minio_backup")
+step14=s[s.index("# --- STEP 14: MinIO S3 backup storage ---"):s.index("\nmenu_config() {",s.index("# --- STEP 14: MinIO S3 backup storage ---"))]
+assert "https" not in step14
+assert "public.crt" not in step14 and "private.key" not in step14
+assert "STEP 14 - Transport" not in step14
+assert "scheme=http" in fn("step_14_configure_minio_backup")
+assert "cat /etc/xdr-minio/connection.txt" in fn("step_14_configure_minio_backup")
+
 
 assert s.index('dp_minio_artifacts_valid "$stage"') < s.index('install -d -m 0700 "$cfg"')
 print("PASS MinIO private endpoint, scoped policy, DRY_RUN, cancellation, artifact preflight, menu replacement")

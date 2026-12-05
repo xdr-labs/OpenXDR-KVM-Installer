@@ -89,11 +89,21 @@ and execute the required steps.
 
 ## Optional DP STEP 14: MinIO S3 backup storage
 
-For new KVM hosts, STEP 14 installs and configures a dedicated MinIO instance. Obtain trusted, compatible MinIO and mc binaries for the host architecture and independently verified SHA-256 digests. Stage them as minio, mc and SHA256SUMS in /root/xdr-installer/minio-artifacts (root-owned; not writable by other users). SHA256SUMS must contain exactly one digest line for each binary. For HTTPS (recommended), also stage public.crt and a mode-0600 private.key; the certificate must have the selected IP SAN and be trusted by the host and DP.
+For new KVM hosts, STEP 14 installs and configures a dedicated MinIO instance. Obtain trusted, compatible MinIO and mc binaries for the host architecture and independently verified SHA-256 digests. Stage them as minio, mc and SHA256SUMS in /root/xdr-installer/minio-artifacts (root-owned; not writable by other users). SHA256SUMS must contain exactly one digest line for each binary. The installer uses HTTP only; no TLS certificates are required.
 
-Select STEP 14, choose the private IPv4 address reachable by the DP nodes, transport, bucket (default stellar-backup) and region (default us-east-1). Port 9000 is the S3 API; the console is disabled and bound to loopback. Prepare sufficient storage at /stellar-backup (prefer a dedicated empty mount; at least 10 GiB free). Keep network access restricted. HTTP is only for isolated trusted networks.
+Select STEP 14, choose the private IPv4 address reachable by the DP nodes, bucket (default stellar-backup) and region (default us-east-1). Use http://<host-ip>:9000 as the S3 endpoint; the console is disabled and bound to loopback. Prepare sufficient storage at /stellar-backup (prefer a dedicated empty mount; at least 10 GiB free). Keep network access restricted. HTTP is only for isolated trusted networks.
 
-The installer generates separate admin and bucket-scoped DP credentials, enables xdr-minio.service and tests LIST/PUT/GET/DELETE. On completion, obtain the connection fields locally from /etc/xdr-minio/connection.txt as root; do not share its contents. In a supported DP release, add the general_s3 destination under System > Data Management > Snapshot Storage Configuration with Mode Backup/Restore. Verify the DP connection and a real backup separately. See [Stellar Cyber 6.6.x general S3 configuration](https://docs.stellarcyber.ai/6.6.x/Configure/DP/Data-Mgmt/Storage-External-S3-General-Config.htm).
+The installer generates separate admin and bucket-scoped DP credentials, enables xdr-minio.service and tests LIST/PUT/GET/DELETE. On completion, run `cat /etc/xdr-minio/connection.txt` locally as root to view the connection fields; do not share its contents. In a supported DP release, add the general_s3 destination under System > Data Management > Snapshot Storage Configuration with Mode Backup/Restore. Verify the DP connection and a real backup separately. See [Stellar Cyber 6.6.x general S3 configuration](https://docs.stellarcyber.ai/6.6.x/Configure/DP/Data-Mgmt/Storage-External-S3-General-Config.htm).
+
+To export a backup to a laptop, use a compatible MinIO Client (mc) on a trusted network with access to TCP 9000. Prefer a dedicated read-only S3 account with ListBucket/GetObject for downloads. For an authorized test, the existing DP credentials can be used but also permit writes and deletes. Keep keys private and avoid saving them in shell history. After the DP backup completes, pause all repository writes and retention/deletion operations, then download the entire bucket into a new empty local directory:
+
+```bash
+mc alias set stellar http://<host-ip>:9000 <access-key> <secret-key> --path on
+mc ls stellar/stellar-backup
+mc mirror stellar/stellar-backup ./stellar-backup
+```
+
+Replace the placeholders and bucket if customized. Use the full repository, not individual snapshot objects; verify the copy and separately test restore. Do not use --remove or copy the MinIO internal disk layout. HTTP is unencrypted; never expose the endpoint to an untrusted network. Remove the local alias after use and protect the downloaded backup.
 
 This is a fresh-install workflow, not an upgrade/reconfiguration tool. A partial installation requires administrator review before retrying. Host-local storage is not independent disaster recovery storage.
 
