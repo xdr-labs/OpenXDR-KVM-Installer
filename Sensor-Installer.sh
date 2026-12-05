@@ -358,8 +358,8 @@ installer_validation_installed() {
 installer_validation_executable_script() {
   local file="$1"
   [[ -s "${file}" ]] || return 1
-  head -n 1 "${file}" 2>/dev/null | grep -Eq '^#![[:space:]]*/.*(bash|sh)([[:space:]]|$)' || return 1
-  if head -c 4096 "${file}" | LC_ALL=C grep -Eiq '<!doctype[[:space:]]+html|<html([[:space:]>])|404[[:space:]]+not[[:space:]]+found|access[[:space:]]+denied|unauthorized'; then
+  head -n 1 "${file}" 2>/dev/null | grep -E >/dev/null '^#![[:space:]]*/.*(bash|sh)([[:space:]]|$)' || return 1
+  if head -c 4096 "${file}" | LC_ALL=C grep -Ei >/dev/null '<!doctype[[:space:]]+html|<html([[:space:]>])|404[[:space:]]+not[[:space:]]+found|access[[:space:]]+denied|unauthorized'; then
     return 1
   fi
   bash -n "${file}" >/dev/null 2>&1
@@ -371,8 +371,8 @@ installer_validation_qcow2() {
   command -v qemu-img >/dev/null 2>&1 || return 2
   # The qemu-img JSON fields are matched as complete, fixed keys; no code is evaluated.
   info=$(LC_ALL=C qemu-img info --output=json "${file}" 2>/dev/null) || return 1
-  printf '%s\n' "${info}" | grep -Eq '"format"[[:space:]]*:[[:space:]]*"qcow2"' || return 1
-  printf '%s\n' "${info}" | grep -Eq '"virtual-size"[[:space:]]*:[[:space:]]*[1-9][0-9]*([,}]|[[:space:]])' || return 1
+  printf '%s\n' "${info}" | grep -E >/dev/null '"format"[[:space:]]*:[[:space:]]*"qcow2"' || return 1
+  printf '%s\n' "${info}" | grep -E >/dev/null '"virtual-size"[[:space:]]*:[[:space:]]*[1-9][0-9]*([,}]|[[:space:]])' || return 1
 }
 
 installer_validation_fs_entry() {
@@ -584,12 +584,12 @@ installer_validation_vm_xml() {
     installer_validation_item FAIL "VM-${role}-XML" 'Unable to read saved libvirt VM XML.'
     return 0
   }
-  if printf '%s\n' "${xml}" | grep -Eq "<interface[[:space:]]+type=['\"](bridge|network)['\"]"; then
+  if printf '%s\n' "${xml}" | grep -E >/dev/null "<interface[[:space:]]+type=['\"](bridge|network)['\"]"; then
     installer_validation_item OK "VM-${role}-NET" 'A bridged or libvirt network management NIC is defined.'
   else
     installer_validation_item FAIL "VM-${role}-NET" 'No expected virtio/network interface definition found.'
   fi
-  if printf '%s\n' "${xml}" | grep -q '<vcpupin[[:space:]]'; then
+  if printf '%s\n' "${xml}" | grep >/dev/null '<vcpupin[[:space:]]'; then
     installer_validation_item OK "VM-${role}-PIN" 'vCPU pinning rules are present in the libvirt XML.'
   else
     installer_validation_item WARN "VM-${role}-PIN" 'No vCPU pinning rules are present in the libvirt XML.' 'Review the CPU affinity step.'
@@ -609,7 +609,7 @@ installer_validation_vm_xml() {
       fi
       ;;
     bridge)
-      if printf '%s\n' "${xml}" | grep -Eq "<interface[[:space:]]+type=['\"]bridge['\"]"; then
+      if printf '%s\n' "${xml}" | grep -E >/dev/null "<interface[[:space:]]+type=['\"]bridge['\"]"; then
         installer_validation_item OK "VM-${role}-SPAN" 'SPAN/network bridge interface exists.'
       else
         installer_validation_item WARN "VM-${role}-SPAN" 'SPAN/network bridge interface is absent.'
@@ -629,8 +629,8 @@ installer_validation_numa() {
     installer_validation_item FAIL "NUMA-${role}" 'Cannot read libvirt NUMA policy.' 'Review CPU affinity configuration.'
     return 0
   }
-  if printf '%s\n' "${policy}" | grep -Eiq 'mode[[:space:]]*:[[:space:]]*strict' &&
-     printf '%s\n' "${policy}" | grep -Eq "nodeset[[:space:]]*:[[:space:]]*${node}([[:space:]]|$)"; then
+  if printf '%s\n' "${policy}" | grep -Ei >/dev/null 'mode[[:space:]]*:[[:space:]]*strict' &&
+     printf '%s\n' "${policy}" | grep -E >/dev/null "nodeset[[:space:]]*:[[:space:]]*${node}([[:space:]]|$)"; then
     installer_validation_item OK "NUMA-${role}" "Strict NUMA memory binding to host node ${node} confirmed."
   else
     installer_validation_item FAIL "NUMA-${role}" "Expected strict NUMA node ${node} is not configured." 'Review CPU/NUMA affinity step.'
@@ -768,7 +768,7 @@ installer_validation_report() {
   fi
   if [[ "${nat_mode}" == yes ]]; then
     installer_validation_interface virbr0 NAT-bridge
-    if command -v virsh >/dev/null 2>&1 && virsh net-info default 2>/dev/null | grep -Eq 'Active:[[:space:]]*yes'; then
+    if command -v virsh >/dev/null 2>&1 && virsh net-info default 2>/dev/null | grep -E >/dev/null 'Active:[[:space:]]*yes'; then
       installer_validation_item OK NAT 'Default libvirt NAT network is active.'
     else
       installer_validation_item FAIL NAT 'Default libvirt NAT network is missing or inactive.'
@@ -786,7 +786,7 @@ installer_validation_report() {
   if [[ "${profile}" == dp ]]; then
     local cluster_mode="${CLUSTER_NIC_TYPE:-BRIDGE}"
     if [[ "${cluster_mode}" == SRIOV ]]; then
-      if [[ -d /sys/kernel/iommu_groups ]] && ls -A /sys/kernel/iommu_groups 2>/dev/null | grep -q .; then
+      if [[ -d /sys/kernel/iommu_groups ]] && ls -A /sys/kernel/iommu_groups 2>/dev/null | grep >/dev/null .; then
         installer_validation_item OK IOMMU 'IOMMU groups are present for SR-IOV.'
       else
         installer_validation_item FAIL IOMMU 'No IOMMU groups found for SR-IOV deployment.'

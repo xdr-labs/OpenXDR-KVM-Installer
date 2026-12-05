@@ -227,3 +227,34 @@ printf '%s\n' "$fail" | grep -qF '[WARN] VM-SENSOR-PIN'
 ''')
 print("PASS PCI hostdev and vCPU-pinning checks distinguish missing configuration")
 print("INSTALLER_VALIDATION_EXTENDED_REGRESSION=PASS")
+
+# A streaming producer must be allowed to finish after the first match.
+run(r'''
+source lib/installer-common.sh
+source lib/installer-validation.sh
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+CONFIG_FILE="$work/config"; STATE_FILE="$work/state"
+STEP_IDS=(01_hw_detect); NUM_STEPS=1
+touch "$CONFIG_FILE"
+printf 'LAST_COMPLETED_STEP="01_hw_detect"\n' > "$STATE_FILE"
+dpkg-query() { return 1; }
+systemctl() { return 1; }
+ip() { return 1; }
+findmnt() { return 1; }
+lvs() { return 1; }
+sysctl() { return 1; }
+swapon() { return 0; }
+virsh() {
+  if [[ "$1" == net-info ]]; then
+    printf 'Active: yes\n'
+    # Enough later output to reproduce early-reader SIGPIPE reliably.
+    head -c 1048576 /dev/zero | tr "\000" x
+    printf "\n"
+  else return 1; fi
+}
+installer_validation_report dp > "$work/report"
+grep -F "[OK] NAT " "$work/report" >/dev/null
+if grep -F "[FAIL] NAT " "$work/report" >/dev/null; then exit 1; fi
+''')
+print("PASS streaming NAT producer under pipefail")
