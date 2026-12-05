@@ -6747,7 +6747,7 @@ EOF
 step_07_lvm_storage() {
   local STEP_ID="07_lvm_storage"
   local STEP_NAME="07. LVM Storage Configuration (AIO)"
-  
+
   log "[STEP 07] Start LVM storage configuration (AIO)"
 
   load_config

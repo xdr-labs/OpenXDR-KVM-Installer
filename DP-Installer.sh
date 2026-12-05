@@ -3172,7 +3172,7 @@ find_if_by_pci() {
     name="$(basename "$iface")"
     # Skip virtual interfaces
     [[ "$name" =~ ^(lo|virbr|vnet|tap|docker|br-|ovs) ]] && continue
-    
+
     iface_pci="$(get_if_pci "$name")"
     if [[ "$iface_pci" == "$pci" ]]; then
       echo "$name"
@@ -3187,13 +3187,13 @@ find_if_by_pci() {
 find_if_by_mac() {
   local mac="$1"
   [[ -z "$mac" ]] && { echo ""; return 0; }
-  
+
   local iface name iface_mac
   for iface in /sys/class/net/*; do
     name="$(basename "$iface")"
     # Skip virtual interfaces
     [[ "$name" =~ ^(lo|virbr|vnet|tap|docker|br-|ovs) ]] && continue
-    
+
     iface_mac="$(get_if_mac "$name")"
     if [[ "$iface_mac" == "$mac" ]]; then
       echo "$name"
@@ -3209,7 +3209,7 @@ resolve_if_name() {
   local preferred_name="$1"
   local pci="$2"
   local mac="$3"
-  
+
   # 1) Check preferred name first
   if [[ -n "$preferred_name" ]] && [[ -e "/sys/class/net/$preferred_name" ]]; then
     # Verify it's not a virtual interface
@@ -3218,7 +3218,7 @@ resolve_if_name() {
       return 0
     fi
   fi
-  
+
   # 2) Try PCI
   if [[ -n "$pci" ]]; then
     local found_by_pci
@@ -3228,7 +3228,7 @@ resolve_if_name() {
       return 0
     fi
   fi
-  
+
   # 3) Try MAC
   if [[ -n "$mac" ]]; then
     local found_by_mac
@@ -3238,7 +3238,7 @@ resolve_if_name() {
       return 0
     fi
   fi
-  
+
   # 4) Not found
   echo ""
 }
@@ -3257,7 +3257,7 @@ normalize_mac() {
 resolve_ifname_by_identity() {
   local pci="$1"
   local mac="$2"
-  
+
   # Normalize inputs
   if [[ -n "$pci" ]]; then
     pci="$(normalize_pci "$pci")"
@@ -3275,7 +3275,7 @@ resolve_ifname_by_identity() {
       return 0
     fi
   fi
-  
+
   # 2) Try MAC if PCI failed or not available
   if [[ -n "$mac" ]]; then
     local found_by_mac
@@ -3285,7 +3285,7 @@ resolve_ifname_by_identity() {
       return 0
     fi
   fi
-  
+
   # 3) Not found
   echo ""
 }
@@ -3328,7 +3328,7 @@ get_effective_nic() {
     echo "$effective_name"
     return 0
   fi
-  
+
   # 2) Resolve by identity (PCI/MAC)
   local pci_val="${!pci_var:-}"
   local mac_val="${!mac_var:-}"
@@ -3347,7 +3347,7 @@ get_effective_nic() {
     echo "$fallback_name"
     return 0
   fi
-  
+
   # 4) Not found
   echo ""
   return 1
@@ -3361,7 +3361,7 @@ build_udev_rule() {
   local pci="$2"
   local mac="$3"
   local extra_attrs="$4"
-  
+
   local rule=""
   if [[ -n "$pci" ]]; then
     pci="$(normalize_pci "$pci")"
@@ -3373,11 +3373,11 @@ build_udev_rule() {
     echo ""
     return 1
   fi
-  
+
   if [[ -n "$extra_attrs" ]]; then
     rule="${rule}, ${extra_attrs}"
   fi
-  
+
   echo "$rule"
 }
 
@@ -3386,12 +3386,12 @@ build_udev_rule() {
 get_if_identity_by_name() {
   local ifname="$1"
   [[ -z "$ifname" ]] && { echo "|"; return 0; }
-  
+
   local pci mac
   pci="$(get_if_pci "$ifname")"
   mac="$(get_if_mac "$ifname")"
   mac="$(normalize_mac "$mac")"
-  
+
   echo "${pci}|${mac}"
 }
 
@@ -3401,17 +3401,17 @@ check_name_conflict() {
   local alias="$1"        # mgt|cltr0|hostmgmt
   local desired_pci="$2"  # Expected PCI (normalized)
   local desired_mac="$3"  # Expected MAC (normalized)
-  
+
   if ! ip link show "$alias" >/dev/null 2>&1; then
     return 0  # Name is free, no conflict
   fi
-  
+
   # Get current occupant's identity
   local current_identity
   current_identity="$(get_if_identity_by_name "$alias")"
   local current_pci="${current_identity%%|*}"
   local current_mac="${current_identity#*|}"
-  
+
   # Normalize for comparison
   if [[ -n "$desired_pci" ]]; then
     desired_pci="$(normalize_pci "$desired_pci")"
@@ -3425,7 +3425,7 @@ check_name_conflict() {
   if [[ -n "$current_mac" ]]; then
     current_mac="$(normalize_mac "$current_mac")"
   fi
-  
+
   # Check if current occupant matches desired
   local matches=0
   if [[ -n "$desired_pci" && -n "$current_pci" && "$current_pci" == "$desired_pci" ]]; then
@@ -3433,11 +3433,11 @@ check_name_conflict() {
   elif [[ -z "$desired_pci" && -n "$desired_mac" && -n "$current_mac" && "$current_mac" == "$desired_mac" ]]; then
     matches=1
   fi
-  
+
   if [[ $matches -eq 1 ]]; then
     return 0  # Correct NIC already has this name
   fi
-  
+
   # Conflict: wrong NIC occupies the name
   log "[ERROR] Name conflict: alias '${alias}' is occupied by PCI=${current_pci:-?}, MAC=${current_mac:-?}, but desired PCI=${desired_pci:-?}, MAC=${desired_mac:-?}"
   return 1
@@ -3449,9 +3449,9 @@ check_external_rules_conflict() {
   local udev_file="$1"  # Our managed udev file to exclude from search
   local conflict_file="/tmp/xdr_nic_conflict.txt"
   local conflicts_found=0
-  
+
   > "$conflict_file"  # Clear conflict file
-  
+
   # Check udev rules (exclude our managed file and backup files)
   local udev_conflicts
   udev_conflicts=$(
@@ -3466,7 +3466,7 @@ check_external_rules_conflict() {
     echo "" >> "$conflict_file"
     conflicts_found=1
   fi
-  
+
   # Check systemd-networkd
   if [[ -d /etc/systemd/network ]] || [[ -d /lib/systemd/network ]]; then
     local systemd_conflicts
@@ -3478,11 +3478,11 @@ check_external_rules_conflict() {
       conflicts_found=1
     fi
   fi
-  
+
   if [[ $conflicts_found -eq 1 ]]; then
     return 1
   fi
-  
+
   return 0
 }
 
@@ -3497,7 +3497,7 @@ check_unique_identities() {
   local host_mac="$6"
   local mgt_bak_pci="${7:-}"
   local mgt_bak_mac="${8:-}"
-  
+
   # Normalize all values
   if [[ -n "$mgt_pci" ]]; then
     mgt_pci="$(normalize_pci "$mgt_pci")"
@@ -3523,7 +3523,7 @@ check_unique_identities() {
   if [[ -n "$mgt_bak_mac" ]]; then
     mgt_bak_mac="$(normalize_mac "$mgt_bak_mac")"
   fi
-  
+
   # Check PCI duplicates (if PCI is available)
   if [[ -n "$mgt_pci" && -n "$cltr0_pci" && "$mgt_pci" == "$cltr0_pci" ]]; then
     log "[ERROR] Duplicate identity: mgt and cltr0 share the same PCI: ${mgt_pci}"
@@ -3553,7 +3553,7 @@ check_unique_identities() {
       return 1
     fi
   fi
-  
+
   # Check MAC duplicates (if PCI is not available, use MAC)
   if [[ -z "$mgt_pci" && -z "$cltr0_pci" ]]; then
     if [[ -n "$mgt_mac" && -n "$cltr0_mac" && "$mgt_mac" == "$cltr0_mac" ]]; then
@@ -3588,7 +3588,7 @@ check_unique_identities() {
       return 1
     fi
   fi
-  
+
   return 0
 }
 
@@ -3645,7 +3645,7 @@ step_01_hw_detect() {
     whiptail_yesno "STEP 01 - Reuse previous selections" "The following values are already set:\n\n- MGT_REDUNDANCY_MODE: ${mgt_mode}\n- MGT_NIC: ${mgt_display}\n- CLTR0_NIC: ${cltr0_display}\n- HOST_NIC: ${host_display}\n- DATA_SSD_LIST: ${DATA_SSD_LIST}\n\nReuse these and skip STEP 01?\n\n(Choose No to re-select NICs/disks.)"
     local reuse_rc=$?
     set -e
-    
+
     if [[ ${reuse_rc} -eq 0 ]]; then
       log "User chose to reuse existing STEP 01 selections (skip STEP 01)."
       save_config_var "MGT_NIC"       "${MGT_NIC}"
@@ -3671,7 +3671,7 @@ step_01_hw_detect() {
       return 0
     fi
   fi
-  
+
 
   ########################
   # 1) List NIC candidates
@@ -3746,7 +3746,7 @@ step_01_hw_detect() {
   local nic_description_width=$((menu_width - 28))
   (( nic_description_width < 12 )) && nic_description_width=12
   step01_copy_menu_with_clipped_descriptions nic_list nic_menu_items 2 "${nic_description_width}"
-  
+
   if [[ "${mgt_mode}" == "single" ]]; then
     local msg_content="Choose the management (mgt) NIC.\nThis is the external uplink for VM management traffic (NAT/bridge side).\nDo NOT select the hostmgmt NIC here.\nCurrent: ${mgt_display:-<none>}\n"
     local centered_msg
@@ -3829,12 +3829,12 @@ step_01_hw_detect() {
   # Calculate menu size dynamically (reuse same calculation as mgt/cltr0 NIC)
   menu_dims=$(step01_calc_wide_menu_size "${idx}" 110 8 160)
   read -r menu_height menu_width menu_list_height <<< "${menu_dims}"
-  
+
   # Center-align the menu message
   local msg_content="Select NIC for direct access (hostmgmt) to the KVM host only.\nThis is NOT the mgt NIC. It is used for host access (no VM NAT).\nIt will be configured as 192.168.0.100/24 without gateway.\n\nCurrent setting: ${HOST_NIC:-<none>}\n"
   local centered_msg
   centered_msg=$(center_menu_message "${msg_content}" "${menu_height}")
-  
+
   host_nic=$(whiptail --title "STEP 01 - Select Host Access NIC" \
                       --menu "${centered_msg}" \
                       "${menu_height}" "${menu_width}" "${menu_list_height}" \
@@ -3878,12 +3878,12 @@ step_01_hw_detect() {
   # Calculate menu size dynamically (reuse same calculation as mgt NIC)
   menu_dims=$(step01_calc_wide_menu_size "${idx}" 110 8 160)
   read -r menu_height menu_width menu_list_height <<< "${menu_dims}"
-  
+
   # Center-align the menu message based on terminal height
   local msg_content="Select NIC for cluster (cltr0).\n\nUsing a different NIC from mgt is recommended.\nCurrent: ${cltr0_display:-<none>}\n"
   local centered_msg
   centered_msg=$(center_menu_message "${msg_content}" "${menu_height}")
-  
+
   cltr0_nic=$(whiptail --title "STEP 01 - Select cltr0 NIC" \
                       --menu "${centered_msg}" \
                       "${menu_height}" "${menu_width}" "${menu_list_height}" \
@@ -3964,7 +3964,7 @@ step_01_hw_detect() {
         break
       fi
     done
-  
+
     # Append to whiptail list
     # Display as: "sda" "1.7T_model" "OFF"
       disk_list+=("${d_name}" "${d_size}_${d_model}" "${flag}")
@@ -4105,12 +4105,12 @@ step_02_hwe_kernel() {
   #######################################
   local cur_kernel hwe_installed hwe_status_detail
   cur_kernel=$(uname -r 2>/dev/null || echo "unknown")
-  
+
   # Check HWE package installation status
   # Check if linux-image-generic-hwe-24.04 is installed via dpkg -l | grep hwe
   hwe_installed="no"
   hwe_status_detail="not installed"
-  
+
   if dpkg -l 2>/dev/null | grep hwe | grep -q "linux-image-generic-hwe-24.04"; then
     hwe_installed="yes"
     hwe_status_detail="HWE kernel installed (linux-image-generic-hwe-24.04)"
@@ -4158,19 +4158,19 @@ step_02_hwe_kernel() {
     skip_msg+="Current kernel: ${cur_kernel}\n\n"
     skip_msg+="Do you want to skip this STEP?\n\n"
     skip_msg+="(Yes: Skip / No: Continue with package update and verification)"
-    
+
     # Temporarily disable set -e to handle cancel gracefully
     set +e
     whiptail_yesno "STEP 02 - HWE Kernel Already Detected" "${skip_msg}" 18 80
     local skip_rc=$?
     set -e
-    
+
     if [[ ${skip_rc} -eq 0 ]]; then
       log "User chose to skip STEP 02 entirely (HWE kernel already detected: ${hwe_status_detail})."
       return 2
     fi
   fi
-  
+
 
   show_textbox "STEP 02 - HWE kernel overview" "${tmp_status}"
 
@@ -4179,7 +4179,7 @@ step_02_hwe_kernel() {
   whiptail_yesno "STEP 02 - confirmation" "Proceed with these actions?\n\n(Yes: continue / No: cancel)"
   local confirm_rc=$?
   set -e
-  
+
   if [[ ${confirm_rc} -ne 0 ]]; then
     log "User canceled STEP 02 execution."
     return 2  # Return 2 to indicate cancellation
@@ -4216,7 +4216,7 @@ step_02_hwe_kernel() {
     new_kernel=$(uname -r 2>/dev/null || echo "unknown")
     hwe_now="no"
     hwe_now_detail="not installed"
-    
+
     # Re-check HWE status: Check if linux-image-generic-hwe-24.04 is installed via dpkg -l | grep hwe
     if dpkg -l 2>/dev/null | grep hwe | grep -q "linux-image-generic-hwe-24.04"; then
       hwe_now="yes"
@@ -5334,7 +5334,7 @@ EOF
   log "[STEP 03] Declarative network configuration finished. Reboot required for apply."
   return 0
 }
-  
+
 
 # STEP 04: validate the actual persistent and active network definitions.
 dp_default_net_xml_ok() {
@@ -5528,7 +5528,7 @@ step_04_kvm_libvirt() {
   #######################################
   # Helper functions for STEP 04
   #######################################
-  
+
   # Check if systemd unit is active (service or socket)
   is_systemd_unit_active_or_socket() {
     local svc="$1"
@@ -5644,7 +5644,7 @@ step_04_kvm_libvirt() {
   read -r dialog_height dialog_width <<< "${dialog_dims}"
   local centered_msg
   centered_msg=$(center_message "Proceed with KVM/Libvirt package install and default network configuration?")
-  
+
   if ! whiptail --title "STEP 04 - confirmation" \
                  --yesno "${centered_msg}" "${dialog_height}" "${dialog_width}"
   then
@@ -5765,7 +5765,7 @@ EOF
       log "[DRY-RUN] Would verify empty domain inventory and transactionally replace default network."
     fi
 
-	
+
   else
     log "[STEP 04] Default network already in desired state (virsh). Skipping redefine."
   fi
@@ -5878,7 +5878,7 @@ EOF
       msg+="\n[STEP 04] Rerun KVM / Libvirt installation and default network (virbr0) setup, then check logs."
 
       log "[STEP 04] Prerequisite validation failed → returning rc=1"
-      
+
       # Debug outputs for troubleshooting
       log "[STEP 04] Debug: systemctl status libvirtd --no-pager:"
       systemctl status libvirtd --no-pager 2>&1 | sed 's/^/[STEP 04]   /' || true
@@ -5890,7 +5890,7 @@ EOF
       virsh net-info default 2>&1 | sed 's/^/[STEP 04]   /' || true
       log "[STEP 04] Debug: virsh net-dumpxml default (first 200 lines):"
       virsh net-dumpxml default 2>&1 | sed -n '1,200p' | sed 's/^/[STEP 04]   /' || true
-      
+
       whiptail_msgbox "STEP 04 validation failed" "${msg}"
       return 1
     fi
@@ -5900,7 +5900,7 @@ EOF
 
   # save_state is called from run_step()
 }
-  
+
 
 
 step_05_kernel_tuning() {
@@ -5996,7 +5996,7 @@ step_05_kernel_tuning() {
   read -r dialog_height dialog_width <<< "${dialog_dims}"
   local centered_msg
   centered_msg=$(center_message "Apply kernel params, disable KSM, disable Swap, and configure IOMMU per docs?\n\n(Yes: continue / No: cancel)")
-  
+
   # Temporarily disable set -e to handle cancel gracefully
   set +e
   whiptail --title "STEP 05 - confirmation" \
@@ -6053,7 +6053,7 @@ step_05_kernel_tuning() {
   else
     log "[WARN] ${grub_file} not found. Skipping GRUB/IOMMU configuration."
   fi
-  
+
   #######################################
   # 1) Add XDR kernel parameter block to sysctl.conf
   #######################################
@@ -6216,7 +6216,7 @@ EOF
   whiptail_yesno "STEP 05 - disable Swap" "Disable Swap per docs and comment /swap.img in /etc/fstab.\n\nProceed now?"
   local swap_rc=$?
   set -e
-  
+
   if [[ ${swap_rc} -eq 0 ]]; then
     do_swapoff=1
   else
@@ -6261,7 +6261,7 @@ EOF
       whiptail_yesno "STEP 05 - swap.img Zeroize" "/swap.img exists.\nDocs recommend zeroize with dd + truncate (takes time).\n\nProceed now?"
       local zeroize_rc=$?
       set -e
-      
+
       if [[ ${zeroize_rc} -eq 0 ]]; then
         do_zeroize=1
       else
@@ -6365,7 +6365,7 @@ step_06_ntpsec() {
   load_config
 
   log "[STEP 06] Install SR-IOV driver (iavf/i40evf) + configure NTPsec"
-  
+
   local tmp_info="/tmp/xdr_step06_info.txt"
   : > "${tmp_info}"
 
@@ -6419,7 +6419,7 @@ step_06_ntpsec() {
   whiptail_yesno "STEP 06 - confirmation" "After checking the selected NIC driver, configure NTPsec on the host.\n\nProceed?"
   local confirm_rc=$?
   set -e
-  
+
   if [[ ${confirm_rc} -ne 0 ]]; then
     log "User canceled STEP 06."
     return 2  # Return 2 to indicate cancellation
@@ -6803,7 +6803,7 @@ step_08_libvirt_hooks() {
   whiptail_yesno "STEP 08 - confirmation" "Create/overwrite /etc/libvirt/hooks/network and qemu scripts per docs.\n\nProceed?"
   local confirm_rc=$?
   set -e
-  
+
   if [[ ${confirm_rc} -ne 0 ]]; then
     log "User canceled STEP 08."
     return 2  # Return 2 to indicate cancellation
@@ -8150,7 +8150,7 @@ step_09_dp_download_v621() {
     whiptail_yesno "STEP 09 - reuse local qcow2" "${msg}"
     local reuse_rc=$?
     set -e
-    
+
     if [[ ${reuse_rc} -eq 0 ]]; then
       use_local_qcow=1
       log "[STEP 09] User chose to use local qcow2 file (${found_local_file})."
@@ -8689,7 +8689,7 @@ Run ${DP_DEPLOY_SCRIPT} with these settings?"
   whiptail_yesno "STEP 10 - DL deploy" "${SUMMARY}"
   local confirm_rc=$?
   set -e
-  
+
   if [[ ${confirm_rc} -ne 0 ]]; then
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 10] User canceled DL-master deploy."
     return 2  # Return 2 to indicate cancellation
@@ -9017,7 +9017,7 @@ Execute ${DP_DEPLOY_SCRIPT} with the above settings?"
   whiptail_yesno "STEP 11 - DA Deployment" "${SUMMARY}"
   local confirm_rc=$?
   set -e
-  
+
   if [[ ${confirm_rc} -ne 0 ]]; then
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 11] User cancelled DA-master deploy."
     return 2  # Return 2 to indicate cancellation
@@ -9145,11 +9145,11 @@ step_12_bridge_attach_v621() {
   fi
 
   local _DRY="${DRY_RUN:-0}"
-  
+
   # Auto-detect VM names: if DL_HOSTNAME/DA_HOSTNAME not set, look in virsh list
   local DL_VM="${DL_HOSTNAME:-}"
   local DA_VM="${DA_HOSTNAME:-}"
-  
+
   # Auto-detect DL_VM
   if [[ -z "${DL_VM}" ]]; then
     log "[STEP 12 Bridge] DL_HOSTNAME not set, auto-detecting DL VM from virsh list"
@@ -9161,7 +9161,7 @@ step_12_bridge_attach_v621() {
       log "[STEP 12 Bridge] No DL VM found, using default: ${DL_VM}"
     fi
   fi
-  
+
   # Auto-detect DA_VM
   if [[ -z "${DA_VM}" ]]; then
     log "[STEP 12 Bridge] DA_HOSTNAME not set, auto-detecting DA VM from virsh list"
@@ -9173,7 +9173,7 @@ step_12_bridge_attach_v621() {
       log "[STEP 12 Bridge] No DA VM found, using default: ${DA_VM}"
     fi
   fi
-  
+
   local bridge_name="${CLUSTER_BRIDGE_NAME:-br-cluster}"
   local cluster_nic
   cluster_nic="$(resolve_ifname_by_identity "${CLTR0_NIC_PCI:-}" "${CLTR0_NIC_MAC:-}")" || return 1
@@ -9452,7 +9452,7 @@ Do you want to continue?"
   # Check NUMA node count - skip CPU Affinity if only 1 NUMA node exists
   local numa_node_count
   numa_node_count=2 # NUMA 0 and 1 verified by dp_step12_cpu_plan
-  
+
   if [[ -z "${numa_node_count}" ]] || [[ "${numa_node_count}" == "0" ]]; then
     # Fallback: try numactl if available
     if command -v numactl >/dev/null 2>&1; then
@@ -9995,7 +9995,7 @@ Do you want to continue?"
       # If seed iso file is missing, generate it
       if [[ ! -f "$seed" ]]; then
         log "[STEP 12] ${vm}: seed ISO missing -> re-generate via cloud-localds: ${seed}"
-        
+
         # Ensure cloud-localds is available
         if ! command -v cloud-localds >/dev/null 2>&1; then
           if [[ "${_DRY}" -eq 1 ]]; then
@@ -10013,17 +10013,17 @@ Do you want to continue?"
         else
           local user_data="/tmp/user-data-${vm}"
           local meta_data="/tmp/meta-data-${vm}"
-          
+
           echo "instance-id: ${vm}" > "${meta_data}"
           echo "local-hostname: ${vm}" >> "${meta_data}"
-          
+
           cat > "${user_data}" <<'CLOUD'
 #cloud-config
 bootcmd:
   - [ growpart, /dev/vda, 1 ]
   - [ resize2fs, /dev/vda1 ]
 CLOUD
-          
+
           cloud-localds "${seed}" "${user_data}" "${meta_data}" >/dev/null 2>&1 || { log "[ERROR] ${vm}: cloud-localds failed (${seed})"; return 1; }
           [[ -f "$seed" ]] || { log "[ERROR] ${vm}: seed ISO still missing after generation (${seed})"; return 1; }
         fi
@@ -10047,7 +10047,7 @@ CLOUD
   # Check NUMA node count - skip CPU list generation if only 1 NUMA node exists
   local numa_node_count
   numa_node_count=2 # NUMA 0 and 1 verified by dp_step12_cpu_plan
-  
+
   if [[ -z "${numa_node_count}" ]] || [[ "${numa_node_count}" == "0" ]]; then
     # Fallback: try numactl if available
     if command -v numactl >/dev/null 2>&1; then
@@ -10056,10 +10056,10 @@ CLOUD
       numa_node_count="1"
     fi
   fi
-  
+
   local DL_CPUS_LIST=""
   local DA_CPUS_LIST=""
-  
+
   if [[ "${numa_node_count}" != "1" ]]; then
     local c
     DL_CPUS_LIST="$(dp_plan_value "$cpu_plan" DL_CPU_IDS | tr ',' ' ')"
@@ -10075,7 +10075,7 @@ CLOUD
   # Cluster Interface Type branching
   ###########################################################################
   local cluster_nic_type="${CLUSTER_NIC_TYPE:-BRIDGE}"
-  
+
   if [[ "${cluster_nic_type}" == "BRIDGE" ]]; then
     log "[STEP 12] Cluster Interface Type: BRIDGE - Executing bridge attach only"
     step_12_bridge_attach_v621
@@ -10316,7 +10316,7 @@ EOF
   # Check NUMA node count - skip CPU Affinity if only 1 NUMA node exists
   local numa_node_count
   numa_node_count=2 # NUMA 0 and 1 verified by dp_step12_cpu_plan
-  
+
   if [[ -z "${numa_node_count}" ]] || [[ "${numa_node_count}" == "0" ]]; then
     # Fallback: try numactl if available
     if command -v numactl >/dev/null 2>&1; then
@@ -10325,7 +10325,7 @@ EOF
       numa_node_count="1"
     fi
   fi
-  
+
   if [[ "${numa_node_count}" == "1" ]]; then
     log "[STEP 12] System has only 1 NUMA node → skipping CPU Affinity configuration"
   else
@@ -10648,7 +10648,7 @@ step_09_dp_download() {
   # 0) Check configuration values
   #######################################
   local ver="${DP_VERSION:-}"
-  
+
   # DP_VERSION gate:
   #   - <= 6.2.0      : keep existing legacy DP-Installer logic unchanged
   #   - 6.2.1 ~ 6.4.x: use compatibility Step 09 path
@@ -10657,7 +10657,7 @@ step_09_dp_download() {
     step_09_dp_download_v621
     return
   fi
-  
+
   local acps_user="${ACPS_USERNAME:-}"
   local acps_pass="${ACPS_PASSWORD:-}"
   local acps_url="${ACPS_BASE_URL:-https://acps.stellarcyber.ai}"
@@ -10768,7 +10768,7 @@ step_09_dp_download() {
   #######################################
   log "[STEP 09] Checking for old version files to remove..."
   log "[STEP 09] Current version: ${ver}, Current qcow2: ${qcow2}, Current sha1: ${sha1}"
-  
+
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     log "[DRY-RUN] Will check and remove old version files from ${dl_img_dir}"
   else
@@ -10785,7 +10785,7 @@ step_09_dp_download() {
         log "[STEP 09] Keeping current version qcow2: ${basename_file}"
       fi
     done < <(find "${dl_img_dir}" -maxdepth 1 -type f -name "aella-dataprocessor-*.qcow2" -print0 2>/dev/null || true)
-    
+
     # Find all sha1 files and remove those that don't match current version
     log "[STEP 09] Scanning for old version sha1 files in ${dl_img_dir}..."
     while IFS= read -r -d '' file; do
@@ -10798,21 +10798,21 @@ step_09_dp_download() {
         log "[STEP 09] Keeping current version sha1: ${basename_file}"
       fi
     done < <(find "${dl_img_dir}" -maxdepth 1 -type f -name "aella-dataprocessor-*.qcow2.sha1" -print0 2>/dev/null || true)
-    
+
     # Remove old virt_deploy_uvp_centos.sh if it exists (will be replaced with new version)
     if [[ -f "${dl_img_dir}/${dp_script}" ]]; then
       log "[STEP 09] Removing existing ${dp_script} (will be replaced with new version)"
       sudo rm -f "${dl_img_dir}/${dp_script}" || log "[WARN] Failed to remove ${dl_img_dir}/${dp_script}"
     fi
-    
+
     # Also clean up DA image directory
     local da_img_dir="/stellar/da/images"
     if [[ -d "${da_img_dir}" ]]; then
       log "[STEP 09] Cleaning up old version files in ${da_img_dir}..."
-      
+
       local current_da_qcow2="aella-dataprocessor-${ver}.qcow2"
       local current_da_sha1="aella-dataprocessor-${ver}.qcow2.sha1"
-      
+
       # Remove old DA qcow2 files
       while IFS= read -r -d '' file; do
         local basename_file
@@ -10824,7 +10824,7 @@ step_09_dp_download() {
           log "[STEP 09] Keeping current version DA qcow2: ${basename_file}"
         fi
       done < <(find "${da_img_dir}" -maxdepth 1 -type f -name "aella-dataprocessor-*.qcow2" -print0 2>/dev/null || true)
-      
+
       # Remove old DA sha1 files
       while IFS= read -r -d '' file; do
         local basename_file
@@ -10836,13 +10836,13 @@ step_09_dp_download() {
           log "[STEP 09] Keeping current version DA sha1: ${basename_file}"
         fi
       done < <(find "${da_img_dir}" -maxdepth 1 -type f -name "aella-dataprocessor-*.qcow2.sha1" -print0 2>/dev/null || true)
-      
+
       if [[ -f "${da_img_dir}/${dp_script}" ]]; then
         log "[STEP 09] Removing existing DA ${dp_script} (will be replaced with new version)"
         sudo rm -f "${da_img_dir}/${dp_script}" || log "[WARN] Failed to remove ${da_img_dir}/${dp_script}"
       fi
     fi
-    
+
     log "[STEP 09] Old version files cleanup completed"
   fi
 
@@ -11520,7 +11520,7 @@ Run virt_deploy_uvp_centos.sh with these settings?"
     whiptail_yesno "STEP 10 - DL deploy" "${SUMMARY}"
     local confirm_rc=$?
     set -e
-    
+
     if [[ ${confirm_rc} -ne 0 ]]; then
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 10] User canceled DL-master deploy."
         return 2  # Return 2 to indicate cancellation
@@ -12659,11 +12659,11 @@ step_12_sriov_cpu_affinity() {
     fi
 
     local _DRY="${DRY_RUN:-0}"
-    
+
     # Auto-detect VM names: if DL_HOSTNAME/DL_VM_NAME not set, look in virsh list
     local DL_VM="${DL_HOSTNAME:-${DL_VM_NAME:-}}"
     local DA_VM="${DA_HOSTNAME:-${DA_VM_NAME:-}}"
-    
+
     # Auto-detect DL_VM
     if [[ -z "${DL_VM}" ]]; then
         log "[STEP 12] DL_HOSTNAME/DL_VM_NAME not set, auto-detecting DL VM from virsh list"
@@ -12675,7 +12675,7 @@ step_12_sriov_cpu_affinity() {
             log "[STEP 12] No DL VM found, using default: ${DL_VM}"
         fi
     fi
-    
+
     # Auto-detect DA_VM
     if [[ -z "${DA_VM}" ]]; then
         log "[STEP 12] DA_HOSTNAME/DA_VM_NAME not set, auto-detecting DA VM from virsh list"
@@ -12700,7 +12700,7 @@ step_12_sriov_cpu_affinity() {
     # Cluster Interface Type branching
     ###########################################################################
     local cluster_nic_type="${CLUSTER_NIC_TYPE:-BRIDGE}"
-    
+
     if [[ "${cluster_nic_type}" == "BRIDGE" ]]; then
       log "[STEP 12] Cluster Interface Type: BRIDGE - Executing bridge attach only"
       step_12_bridge_attach_legacy
@@ -13123,7 +13123,7 @@ EOF
     # Check NUMA node count - skip CPU Affinity if only 1 NUMA node exists
     local numa_node_count
     numa_node_count=2 # NUMA 0 and 1 verified by dp_step12_cpu_plan
-    
+
     if [[ -z "${numa_node_count}" ]] || [[ "${numa_node_count}" == "0" ]]; then
         # Fallback: try numactl if available
         if command -v numactl >/dev/null 2>&1; then
@@ -13132,7 +13132,7 @@ EOF
             numa_node_count="1"
         fi
     fi
-    
+
     if [[ "${numa_node_count}" == "1" ]]; then
         log "[STEP 12] System has only 1 NUMA node → skipping CPU Affinity configuration"
     else
@@ -13214,7 +13214,7 @@ EOF
     # 7. DL data disk (LV) attach (vg_dl/lv_dl → vdb, --config)
     ###########################################################################
     local DATA_LV="/dev/mapper/vg_dl-lv_dl"
-    
+
     # Helper: extract the full <disk>...</disk> XML block that contains target dev='vdb'
     # NOTE: In libvirt XML, <source ...> often appears BEFORE <target ...>,
     # so parsing with `grep -A ... "target dev='vdb'"` is unreliable.
@@ -13292,7 +13292,7 @@ EOF
 
         echo "${source_dev}"
     }
-    
+
     # Helper function to normalize device paths for comparison
     normalize_device_path() {
         local path="$1"
@@ -13300,7 +13300,7 @@ EOF
             echo ""
             return
         fi
-        
+
         # If path exists, resolve symlinks with readlink -f
         if [[ -e "${path}" ]]; then
             readlink -f "${path}" 2>/dev/null || echo "${path}"
@@ -13308,7 +13308,7 @@ EOF
             echo "${path}"
         fi
     }
-    
+
     # Helper function to get device major:minor numbers
     get_device_majmin() {
         local path="$1"
@@ -13316,25 +13316,25 @@ EOF
             echo ""
             return
         fi
-        
+
         # Use stat to get major:minor (format: hex:hex or dec:dec)
         stat -Lc '%t:%T' "${path}" 2>/dev/null || echo ""
     }
-    
+
     # Helper function to compare two device paths (handles /dev/mapper/... vs /dev/dm-*)
     compare_device_paths() {
         local path1="$1"
         local path2="$2"
-        
+
         if [[ -z "${path1}" ]] || [[ -z "${path2}" ]]; then
             return 1
         fi
-        
+
         # Try readlink -f canonicalization first
         local canonical1 canonical2
         canonical1=$(readlink -f "${path1}" 2>/dev/null || echo "")
         canonical2=$(readlink -f "${path2}" 2>/dev/null || echo "")
-        
+
         # If both canonicalizations succeeded, compare them
         if [[ -n "${canonical1}" ]] && [[ -n "${canonical2}" ]]; then
             if [[ "${canonical1}" == "${canonical2}" ]]; then
@@ -13346,19 +13346,19 @@ EOF
         local majmin1 majmin2
         majmin1=$(get_device_majmin "${path1}")
         majmin2=$(get_device_majmin "${path2}")
-        
+
         if [[ -n "${majmin1}" ]] && [[ -n "${majmin2}" ]] && [[ "${majmin1}" == "${majmin2}" ]]; then
             return 0
         fi
-        
+
         # Last resort: string comparison (for non-existent paths or files)
         if [[ "${path1}" == "${path2}" ]]; then
             return 0
         fi
-        
+
         return 1
     }
-    
+
     # Helper function to check VM state (running or shutoff)
     get_vm_state() {
         local vm_name="$1"
@@ -13366,32 +13366,32 @@ EOF
         state=$(virsh domstate "${vm_name}" 2>/dev/null | head -1 || echo "")
         echo "${state}"
     }
-    
+
     # Helper function to check if vdb is correctly attached (config/persistent check)
     check_vdb_attached_config() {
         local vm_name="$1"
         local expected_lv="$2"
         local current_source
-        
+
         # Use --inactive to check persistent config
         local vdb_xml
         vdb_xml="$(get_vdb_disk_block "${vm_name}" 1 || true)"
-        
+
         if [[ -z "${vdb_xml}" ]]; then
             return 1  # vdb not found in config
         fi
-        
+
         # Extract source from config XML
         local source_dev=""
         source_dev=$(echo "${vdb_xml}" | grep -E "source dev=" | sed -E "s/.*source dev=['\"]([^'\"]+)['\"].*/\1/" | head -1 || echo "")
         if [[ -z "${source_dev}" ]]; then
             source_dev=$(echo "${vdb_xml}" | grep -E "source file=" | sed -E "s/.*source file=['\"]([^'\"]+)['\"].*/\1/" | head -1 || echo "")
         fi
-        
+
         if [[ -z "${source_dev}" ]]; then
             return 1
         fi
-        
+
         # Use compare_device_paths to handle /dev/mapper/... vs /dev/dm-* cases
         if compare_device_paths "${source_dev}" "${expected_lv}"; then
             return 0  # Config matches
@@ -13399,36 +13399,36 @@ EOF
             return 1  # Config does not match
         fi
     }
-    
+
     # Helper function to check if vdb is correctly attached (live check)
     check_vdb_attached_live() {
         local vm_name="$1"
         local expected_lv="$2"
-        
+
         # Use domblklist to check live state
         local blklist_output
         blklist_output=$(virsh domblklist "${vm_name}" --details 2>/dev/null || virsh domblklist "${vm_name}" 2>/dev/null || echo "")
-        
+
         if [[ -z "${blklist_output}" ]]; then
             return 1  # Cannot get live block list
         fi
-        
+
         # Check if vdb exists and points to expected LV
         local vdb_line
         vdb_line=$(echo "${blklist_output}" | grep -E "vdb\s+" || echo "")
-        
+
         if [[ -z "${vdb_line}" ]]; then
             return 1  # vdb not found in live state
         fi
-        
+
         # Extract source from domblklist output
         local source_dev
         source_dev=$(echo "${vdb_line}" | awk '{print $NF}' || echo "")
-        
+
         if [[ -z "${source_dev}" ]]; then
             return 1
         fi
-        
+
         # Use compare_device_paths to handle /dev/mapper/... vs /dev/dm-* cases
         if compare_device_paths "${source_dev}" "${expected_lv}"; then
             return 0  # Live matches
@@ -13449,15 +13449,15 @@ EOF
                 if [[ "${vm_state}" == *"running"* ]]; then
                     dl_running=1
                 fi
-                
+
                 log "[STEP 12] ${DL_VM} state: ${vm_state}"
-                
+
                 # Check if vdb is already correctly attached (both config and live if running)
                 local config_ok=0 live_ok=0
                 if check_vdb_attached_config "${DL_VM}" "${DATA_LV}"; then
                     config_ok=1
                 fi
-                
+
                 if [[ ${dl_running} -eq 1 ]]; then
                     if check_vdb_attached_live "${DL_VM}" "${DATA_LV}"; then
                         live_ok=1
@@ -13466,9 +13466,9 @@ EOF
                     # Shutoff state: live check not applicable
                     live_ok=1
                 fi
-                
+
                 log "[STEP 12] Verification before attach: config_ok=${config_ok}, live_ok=$(fmt_live_ok ${dl_running} ${live_ok})"
-                
+
                 # Determine if attachment is needed
                 local needs_attach=1
                 if [[ ${dl_running} -eq 1 ]]; then
@@ -13482,7 +13482,7 @@ EOF
                         needs_attach=0
                     fi
                 fi
-                
+
                 if [[ ${needs_attach} -eq 0 ]]; then
                     log "[STEP 12] ${DL_VM} already has correct data disk(${DATA_LV}) as vdb → skipping"
                 else
@@ -13492,7 +13492,7 @@ EOF
                     if [[ -n "${current_vdb_source}" ]]; then
                         log "[STEP 12] ${DL_VM} has vdb but it's not ${DATA_LV} (current: ${current_vdb_source})"
                         log "[STEP 12] Will detach current vdb and attach ${DATA_LV} as vdb"
-                        
+
                         # Detach existing vdb based on VM state
                         if [[ ${dl_running} -eq 1 ]]; then
                             log "[STEP 12] Detaching vdb (live+config) from ${DL_VM}..."
@@ -13504,12 +13504,12 @@ EOF
                         fi
                         sleep 1
                     fi
-                    
+
                     # Attempt to attach the data disk
                     local attach_mode=""
                     local is_block_device=0
                     local is_file=0
-                    
+
                     # Detect device type
                     if [[ -b "${DATA_LV}" ]]; then
                         is_block_device=1
@@ -13518,16 +13518,16 @@ EOF
                         is_file=1
                         log "[STEP 12] ${DATA_LV} is a file"
                     fi
-                    
+
                     if [[ ${dl_running} -eq 1 ]]; then
                         attach_mode="live+config"
                         log "[STEP 12] Attaching ${DATA_LV} as vdb to ${DL_VM} (attach mode: ${attach_mode})..."
-                        
+
                         # Try --persistent first (if supported)
                         local attach_success=0
                         local config_attach_success=0
                         local attach_cmd=""
-                        
+
                         # Build attach command based on device type
                         if [[ ${is_block_device} -eq 1 ]]; then
                             # Block device: use --subdriver raw (or omit subdriver, let libvirt auto-detect)
@@ -13536,7 +13536,7 @@ EOF
                             # File: use default (libvirt will detect format)
                             attach_cmd="virsh attach-disk \"${DL_VM}\" \"${DATA_LV}\" vdb --persistent"
                         fi
-                        
+
                         if eval "${attach_cmd}" >/dev/null 2>&1; then
                             attach_success=1
                             config_attach_success=1  # --persistent includes config
@@ -13544,7 +13544,7 @@ EOF
                         else
                             # Fallback: attach live first, then config
                             log "[STEP 12] --persistent not available or failed, using live+config two-step"
-                            
+
                             if [[ ${is_block_device} -eq 1 ]]; then
                                 # Block device: no subdriver specified (raw is default for block devices)
                                 if virsh attach-disk "${DL_VM}" "${DATA_LV}" vdb --live >/dev/null 2>&1; then
@@ -13585,14 +13585,14 @@ EOF
                                 fi
                             fi
                         fi
-                        
+
                         if [[ ${attach_success} -eq 0 ]]; then
                             log "[WARN] ${DL_VM} data disk attach command failed, will verify actual status"
                         fi
                     else
                         attach_mode="config-only"
                         log "[STEP 12] Attaching ${DATA_LV} as vdb to ${DL_VM} (attach mode: ${attach_mode})..."
-                        
+
                         # For block devices, libvirt will auto-detect raw, no need to specify
                         local config_attach_success=0
                         if virsh attach-disk "${DL_VM}" "${DATA_LV}" vdb --config >/dev/null 2>&1; then
@@ -13601,24 +13601,24 @@ EOF
                             log "[WARN] ${DL_VM} data disk attach command failed, will verify actual status"
                         fi
                     fi
-                    
+
                     # Verification with retry
                     sleep 1
                     local verification_passed=0
                     local verify_count=0
                     local max_verify_attempts=3
                     local final_config_ok=0 final_live_ok=0
-                    
+
                     while [[ ${verify_count} -lt ${max_verify_attempts} ]]; do
                         verify_count=$((verify_count + 1))
-                        
+
                         # Check config
                         if check_vdb_attached_config "${DL_VM}" "${DATA_LV}"; then
                             final_config_ok=1
                         else
                             final_config_ok=0
                         fi
-                        
+
                         # Check live (only if running)
                         if [[ ${dl_running} -eq 1 ]]; then
                             if check_vdb_attached_live "${DL_VM}" "${DATA_LV}"; then
@@ -13629,9 +13629,9 @@ EOF
                         else
                             final_live_ok=1  # Not applicable for shutoff
                         fi
-                        
+
                         log "[STEP 12] Verification attempt ${verify_count}/${max_verify_attempts}: config_ok=${final_config_ok}, live_ok=$(fmt_live_ok ${dl_running} ${final_live_ok})"
-                        
+
                         # Determine success based on VM state
                         if [[ ${dl_running} -eq 1 ]]; then
                             # For running VM: live_ok==1 is required
@@ -13645,7 +13645,7 @@ EOF
                                     sleep 1
                                     continue
                                 else
-                                    # After max attempts, if live is OK and config attach command succeeded, 
+                                    # After max attempts, if live is OK and config attach command succeeded,
                                     # treat as success (will be marked as "persistence pending" in final reporting)
                                     if [[ ${config_attach_success} -eq 1 ]]; then
                                         verification_passed=1
@@ -13660,12 +13660,12 @@ EOF
                                 break
                             fi
                         fi
-                        
+
                         if [[ ${verify_count} -lt ${max_verify_attempts} ]]; then
                             sleep 1
                         fi
                     done
-                    
+
                     # Extended retry for config_ok (up to 5 seconds total)
                     if [[ ${dl_running} -eq 1 ]] && [[ ${final_live_ok} -eq 1 ]] && [[ ${final_config_ok} -eq 0 ]] && [[ ${verification_passed} -eq 0 ]]; then
                         local config_retry_count=0
@@ -13681,11 +13681,11 @@ EOF
                             fi
                         done
                     fi
-                    
+
                     # Final recovery attempt if verification failed
                     if [[ ${verification_passed} -eq 0 ]]; then
                         log "[WARN] Verification failed after ${max_verify_attempts} attempts, performing final recovery..."
-                        
+
                         # One more detach/attach cycle
                         if [[ ${dl_running} -eq 1 ]]; then
                             virsh detach-disk "${DL_VM}" vdb --live >/dev/null 2>&1 || true
@@ -13703,9 +13703,9 @@ EOF
                             sleep 1
                             virsh attach-disk "${DL_VM}" "${DATA_LV}" vdb --config >/dev/null 2>&1 || true
                         fi
-                        
+
                         sleep 2
-                        
+
                         # Final verification after recovery
                         final_config_ok=0
                         final_live_ok=0
@@ -13719,7 +13719,7 @@ EOF
                         else
                             final_live_ok=1
                         fi
-                        
+
                         if [[ ${dl_running} -eq 1 ]]; then
                             # For running VM: live_ok==1 is sufficient
                             if [[ ${final_live_ok} -eq 1 ]]; then
@@ -13731,7 +13731,7 @@ EOF
                             fi
                         fi
                     fi
-                    
+
                     # Final status reporting
                     if [[ ${verification_passed} -eq 1 ]]; then
                         # Check if we have a partial success case (live OK but config not OK for running VM)
@@ -14016,7 +14016,7 @@ step_13_install_dp_cli() {
     read -r dialog_height dialog_width <<< "${dialog_dims}"
     local centered_msg
     centered_msg=$(center_message "Install DP Appliance CLI package (dp_cli) on the host\nand apply it to the stellar user.\n\n(Will download latest version from GitHub: https://github.com/RickLee-kr/Stellar-appliance-cli)\n\nDo you want to continue?")
-    
+
     if ! whiptail --title "STEP 13 Execution Confirmation" \
                   --yesno "${centered_msg}" "${dialog_height}" "${dialog_width}"
     then
@@ -14123,7 +14123,7 @@ step_13_install_dp_cli() {
 
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 13] Downloading dp_cli from GitHub: ${GITHUB_REPO}"
         echo "=== Downloading from GitHub (this may take a moment) ==="
-        
+
         # Download using wget or curl
         if command -v wget >/dev/null 2>&1; then
             if ! wget --progress=bar:force -O "${ZIP_FILE}" "${DOWNLOAD_URL}" >>"${ERRLOG}" 2>&1; then

@@ -6240,11 +6240,11 @@ step_07_sensor_download() {
   if [[ "${skip_lv_creation}" == "no" ]]; then
     if [[ "${lv_exists}" == "no" ]]; then
     log "[STEP 07] Creating lv_sensor_root LV (${LV_SIZE_GB}GB)"
-    
+
     # OpenXDR Method: Existing OS VG use (auto-detected)
     local UBUNTU_VG="${OS_UBUNTU_VG}"
     local SENSOR_ROOT_LV="lv_sensor_root"
-    
+
     if lvs "${UBUNTU_VG}/${SENSOR_ROOT_LV}" >/dev/null 2>&1; then
       log "[STEP 07] LV ${UBUNTU_VG}/${SENSOR_ROOT_LV} already exists -> skipping creation"
       lv_path="${UBUNTU_VG}/${SENSOR_ROOT_LV}"
