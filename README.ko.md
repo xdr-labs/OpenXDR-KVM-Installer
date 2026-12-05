@@ -115,7 +115,7 @@ Installer별 정확한 OS/resource 요구사항은 영문 상세 reference를 �
 
 신규 KVM 호스트에서 STEP 14를 실행합니다. 호스트 아키텍처에 맞는 신뢰할 수 있는 MinIO 및 mc 바이너리와 별도로 확인한 SHA-256 값을 준비한 후 /root/xdr-installer/minio-artifacts에 minio, mc, SHA256SUMS 파일로 저장합니다. SHA256SUMS에는 각 바이너리의 해시를 한 줄씩 기재합니다. 디렉터리는 root 소유이며 다른 사용자의 쓰기 권한이 없어야 합니다. HTTPS(권장)를 사용하려면 호스트 및 DP가 신뢰하는 IP SAN 인증서 public.crt와 private.key(0600)도 준비합니다.
 
-DP 노드에서 접근 가능한 사설 IPv4, 전송 방식, Bucket(기본 stellar-backup), Region(기본 us-east-1)을 선택합니다. S3 API는 TCP 9000이며 콘솔은 비활성화하고 loopback에 바인딩합니다. /stellarcyber-minio에 충분한 백업 용량을 확보합니다(별도 빈 마운트 권장, 최소 여유 10 GiB). HTTP는 격리된 신뢰 네트워크에서만 사용합니다.
+DP 노드에서 접근 가능한 사설 IPv4, 전송 방식, Bucket(기본 stellar-backup), Region(기본 us-east-1)을 선택합니다. S3 API는 TCP 9000이며 콘솔은 비활성화하고 loopback에 바인딩합니다. /stellar-backup에 충분한 백업 용량을 확보합니다(별도 빈 마운트 권장, 최소 여유 10 GiB). HTTP는 격리된 신뢰 네트워크에서만 사용합니다.
 
 설치기는 전용 서비스 및 관리자/DP 계정을 만들고 Bucket 범위의 LIST/PUT/GET/DELETE를 검증합니다. 완료 후 root만 읽을 수 있는 /etc/xdr-minio/connection.txt를 로컬에서 확인합니다. DP의 System > Data Management > Snapshot Storage Configuration에서 Backup/Restore, general_s3를 선택해 연결 정보를 등록하고 실제 백업을 별도로 검증합니다. [Stellar Cyber 6.6.x 공식 설정 문서](https://docs.stellarcyber.ai/6.6.x/Configure/DP/Data-Mgmt/Storage-External-S3-General-Config.htm)를 참고합니다.
 

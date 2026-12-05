@@ -43,5 +43,15 @@ assert not re.search(r"nfs",s,re.I)
 assert '"14_configure_minio_backup"' in s
 assert 'dp_minio_install "$ip" "$scheme" "$bucket" "$region" "$stage"' in s
 assert "127.0.0.1:9001" in s and "MINIO_BROWSER=off" in s
+# Data root and default bucket share the same memorable name.
+assert "/stellarcyber-minio" not in s
+assert "data=/stellar-backup " in s
+assert "RequiresMountsFor=/stellar-backup" in s
+assert "ReadWritePaths=/stellar-backup" in s
+assert "--certs-dir /opt/xdr-minio/certs /stellar-backup" in s
+assert "/stellar-backup" in fn("dp_minio_validation")
+assert "Data: /stellar-backup" in fn("step_14_configure_minio_backup")
+assert " stellar-backup)" in fn("step_14_configure_minio_backup")
+
 assert s.index('dp_minio_artifacts_valid "$stage"') < s.index('install -d -m 0700 "$cfg"')
 print("PASS MinIO private endpoint, scoped policy, DRY_RUN, cancellation, artifact preflight, menu replacement")

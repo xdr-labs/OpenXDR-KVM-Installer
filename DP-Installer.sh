@@ -14397,8 +14397,8 @@ dp_minio_validation() {
     return 0
   fi
   if systemctl is-active --quiet xdr-minio.service && dp_minio_ready "$scheme://$ip:9000" &&
-     [[ -x /opt/xdr-minio/bin/minio && -x /opt/xdr-minio/bin/mc && ! -L /stellarcyber-minio &&
-        "$(stat -c '%U:%G %a' /stellarcyber-minio 2>/dev/null)" == 'xdr-minio:xdr-minio 750' ]]; then
+     [[ -x /opt/xdr-minio/bin/minio && -x /opt/xdr-minio/bin/mc && ! -L /stellar-backup &&
+        "$(stat -c '%U:%G %a' /stellar-backup 2>/dev/null)" == 'xdr-minio:xdr-minio 750' ]]; then
     installer_validation_item OK MINIO 'Service readiness verified; initial S3 CRUD test recorded. DP backup not verified here.'
   else
     installer_validation_item FAIL MINIO 'MinIO service, storage or readiness failed.'
@@ -14412,7 +14412,7 @@ dp_minio_validation() {
 dp_minio_install() (
   umask 077
   local ip="$1" scheme="$2" bucket="$3" region="$4" stage="$5"
-  local cfg=/etc/xdr-minio bin=/opt/xdr-minio/bin data=/stellarcyber-minio unit=/etc/systemd/system/xdr-minio.service
+  local cfg=/etc/xdr-minio bin=/opt/xdr-minio/bin data=/stellar-backup unit=/etc/systemd/system/xdr-minio.service
   local endpoint="$scheme://$ip:9000" settings="$ip|$scheme|$bucket|$region"
   local admin admin_secret access secret name free listeners tmp
   [[ "${DRY_RUN:-1}" == 0 && "$EUID" == 0 ]] || return 1
@@ -14479,19 +14479,19 @@ dp_minio_install() (
 Description=XDR Installer MinIO S3 backup storage
 Wants=network-online.target
 After=network-online.target
-RequiresMountsFor=/stellarcyber-minio
+RequiresMountsFor=/stellar-backup
 
 [Service]
 User=xdr-minio
 Group=xdr-minio
 EnvironmentFile=/etc/xdr-minio/server.env
-ExecStart=/opt/xdr-minio/bin/minio server --address ${MINIO_BIND} --console-address 127.0.0.1:9001 --certs-dir /opt/xdr-minio/certs /stellarcyber-minio
+ExecStart=/opt/xdr-minio/bin/minio server --address ${MINIO_BIND} --console-address 127.0.0.1:9001 --certs-dir /opt/xdr-minio/certs /stellar-backup
 Restart=on-failure
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/stellarcyber-minio
+ReadWritePaths=/stellar-backup
 UMask=0077
 
 [Install]
@@ -14540,7 +14540,7 @@ step_14_configure_minio_backup() {
     whiptail_msgbox 'STEP 14 - Invalid settings' 'Use private IPv4, lowercase bucket (3-63 characters), and valid region.'
     return 1
   fi
-  if ! whiptail_yesno 'STEP 14 - Confirm fresh MinIO install' "Endpoint: $scheme://$ip:9000\nBucket: $bucket\nRegion: $region\nData: /stellarcyber-minio\nUse a dedicated empty mounted filesystem if possible. Verify capacity and ACLs. Fresh installation only.\nContinue?"; then return 2; fi
+  if ! whiptail_yesno 'STEP 14 - Confirm fresh MinIO install' "Endpoint: $scheme://$ip:9000\nBucket: $bucket\nRegion: $region\nData: /stellar-backup\nUse a dedicated empty mounted filesystem if possible. Verify capacity and ACLs. Fresh installation only.\nContinue?"; then return 2; fi
   if [[ "$scheme" == http ]] && ! whiptail_yesno 'STEP 14 - HTTP WARNING' 'Backup data is unencrypted in transit. Proceed on isolated trusted network only?'; then return 2; fi
   if [[ "${DRY_RUN:-1}" == 1 ]]; then
     whiptail_msgbox 'STEP 14 - DRY RUN' 'Would install verified MinIO binaries, create private bucket/account and test S3 operations. No changes applied.'
@@ -15036,7 +15036,7 @@ The S3 API binds to a private host IP on TCP 9000; console is local-only.
 Creates a private bucket and dedicated DP account with bucket-scoped permissions.
 The credentials are stored in /etc/xdr-minio/connection.txt (root only).
 Register general_s3 in DP Snapshot Storage Configuration and verify backup/restore.
-Data directory: /stellarcyber-minio. Size and monitor the filesystem.
+Data directory: /stellar-backup. Size and monitor the filesystem.
 Fresh installation only; partial installations require administrator review.
 
 🔧 **Scenario 2: Partial Installation or Reconfiguration**
