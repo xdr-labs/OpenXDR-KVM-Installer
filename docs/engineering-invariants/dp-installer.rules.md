@@ -18,6 +18,7 @@ All current logic, defaults, UI text, and operational flow are intentional.
   - LVM storage provisioning
   - DL-master and DA-master VM deployment
   - DP Appliance CLI installation
+  - Optional fresh-install MinIO S3 backup storage
 - This script is **stateful**, **re-runnable**, and **menu-driven**.
 - It must remain usable as a standalone installer without dependencies on
   Sensor installers.
@@ -30,7 +31,7 @@ All current logic, defaults, UI text, and operational flow are intentional.
 - STEPs are defined by two parallel arrays:
   - STEP_IDS (internal identity, used for state tracking)
   - STEP_NAMES (display-only, shown to users)
-- The order and meaning of STEP_IDS must never change.
+- Preserve STEP 01–13 identity and order. Owner-approved fresh-install replacement: STEP 14 is 14_configure_minio_backup (MinIO general S3 backup). No legacy migration is in scope.
 - STEP indices are part of the persistent state contract.
 
 ### 2.2 STEP Execution Rules

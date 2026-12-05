@@ -249,13 +249,13 @@ scenarios:
   invariants:
   - Installer regression checks preserve deployment safety and compatibility
   release_gate: true
-- id: DP-NFS-OOM-001
+- id: DP-OOM-001
   cost: cheap
   estimated_seconds: 10
   timeout_seconds: 60
   agent_default: true
   scope: static
-  name: DP-NFS-OOM-001 deterministic offline regression
+  name: DP-OOM-001 deterministic offline regression
   level: static
   domains:
   - core
@@ -264,7 +264,28 @@ scenarios:
   - pr
   platforms:
   - linux
-  command: python3 tests/dp-nfs-oom-regression.py
+  command: python3 tests/dp-oom-regression.py
   invariants:
   - Installer regression checks preserve deployment safety and compatibility
+  release_gate: true
+
+- id: DP-MINIO-001
+  cost: cheap
+  estimated_seconds: 10
+  timeout_seconds: 60
+  agent_default: true
+  scope: static
+  name: MinIO STEP 14 offline regression
+  level: static
+  domains:
+  - core
+  triggers:
+  - affected
+  - pr
+  platforms:
+  - linux
+  command: python3 tests/dp-minio-regression.py
+  invariants:
+  - Fresh installation requires verified artifacts; DP S3 permissions remain bucket scoped
+  - DRY_RUN and cancel do not install services
   release_gate: true

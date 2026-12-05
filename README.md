@@ -87,6 +87,16 @@ DRY_RUN=0
 
 and execute the required steps.
 
+## Optional DP STEP 14: MinIO S3 backup storage
+
+For new KVM hosts, STEP 14 installs and configures a dedicated MinIO instance. Obtain trusted, compatible MinIO and mc binaries for the host architecture and independently verified SHA-256 digests. Stage them as minio, mc and SHA256SUMS in /root/xdr-installer/minio-artifacts (root-owned; not writable by other users). SHA256SUMS must contain exactly one digest line for each binary. For HTTPS (recommended), also stage public.crt and a mode-0600 private.key; the certificate must have the selected IP SAN and be trusted by the host and DP.
+
+Select STEP 14, choose the private IPv4 address reachable by the DP nodes, transport, bucket (default stellar-backup) and region (default us-east-1). Port 9000 is the S3 API; the console is disabled and bound to loopback. Prepare sufficient storage at /stellarcyber-minio (prefer a dedicated empty mount; at least 10 GiB free). Keep network access restricted. HTTP is only for isolated trusted networks.
+
+The installer generates separate admin and bucket-scoped DP credentials, enables xdr-minio.service and tests LIST/PUT/GET/DELETE. On completion, obtain the connection fields locally from /etc/xdr-minio/connection.txt as root; do not share its contents. In a supported DP release, add the general_s3 destination under System > Data Management > Snapshot Storage Configuration with Mode Backup/Restore. Verify the DP connection and a real backup separately. See [Stellar Cyber 6.6.x general S3 configuration](https://docs.stellarcyber.ai/6.6.x/Configure/DP/Data-Mgmt/Storage-External-S3-General-Config.htm).
+
+This is a fresh-install workflow, not an upgrade/reconfiguration tool. A partial installation requires administrator review before retrying. Host-local storage is not independent disaster recovery storage.
+
 ## Reboot and resume
 
 Some network/kernel steps intentionally require a reboot.

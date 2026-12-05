@@ -58,6 +58,6 @@ print("PASS prerequisite/cancel return-code corrections")
 assert s.count('sleep 10\n        if [[ "$(LC_ALL=C virsh domstate')==2
 print("PASS both post-wait running-state rechecks")
 ids=lambda x:re.findall(r'^  "([0-9]{2}_[a-z0-9_]+)"$',x.split("STEP_IDS=(\n",1)[1].split("\n)",1)[0],re.M)
-assert len(ids(s))==14 and ids(s)[0]=="01_hw_detect" and ids(s)[-1]=="14_configure_nfs_backup"
+assert len(ids(s))==14 and ids(s)[0]=="01_hw_detect" and ids(s)[-1]=="14_configure_minio_backup"
 assert s.count("dp_rename_existing_vm() {")==1 and s.count('"7" "Rename Existing VM"')==1
-print("PASS unchanged STEP IDs and complete Rename/menu implementation")
+print("PASS STEP count, replacement STEP 14 ID and complete Rename/menu implementation")

@@ -82,7 +82,7 @@ STEP_IDS=(
   "11_da_master_deploy"
   "12_sriov_cpu_affinity"
   "13_install_dp_cli"
-  "14_configure_nfs_backup"
+  "14_configure_minio_backup"
 )
 
 # STEP display names (shown in UI)
@@ -100,7 +100,7 @@ STEP_NAMES=(
   "Deploy DA-master VM"
   "SR-IOV / CPU Affinity / PCI Passthrough"
   "Install DP Appliance CLI package"
-  "Configure NFS backup server (DP configuration backup only)"
+  "Configure MinIO S3 Backup Storage"
 )
 
 NUM_STEPS=${#STEP_IDS[@]}
@@ -931,40 +931,10 @@ installer_validation_report() {
           done
         fi
       fi
-      if installer_validation_installed nfs-kernel-server; then
-        installer_validation_service nfs-server NFS no
-        local export_dir="${NFS_BACKUP_EXPORT_DIR:-/stellarcyber}" export_line=''
-        if [[ ! -d "${export_dir}" || ! -r /etc/exports ]]; then
-          installer_validation_item FAIL NFS-EXPORT 'NFS backup export path or exports file is missing.'
-        else
-          export_line=$(awk -v dir="${export_dir}" '$1==dir && $1 !~ /^#/ {print; exit}' /etc/exports)
-          if [[ -z "${export_line}" ]]; then
-            installer_validation_item FAIL NFS-EXPORT 'NFS export directory is not configured in /etc/exports.'
-          else
-            if command -v xdr_nfs_verify_managed_block >/dev/null; then
-              local clients mode="${NFS_BACKUP_CLIENT_MODE:-single}"
-              if [[ "$mode" == cidr ]]; then clients="${NFS_BACKUP_ALLOWED_CLIENT_CIDR:-}"; else clients="${NFS_BACKUP_ALLOWED_CLIENT:-}"; fi
-              if clients=$(xdr_nfs_normalize_clients "$mode" "$clients") &&
-                 xdr_nfs_verify_managed_block "$export_dir" "$clients" &&
-                 xdr_nfs_post_apply_verify_ok "$export_dir" "$clients"; then
-                installer_validation_item OK NFS-EXPORT 'Managed and effective NFS client allowlists match saved configuration.'
-              else
-                installer_validation_item WARN NFS-EXPORT 'NFS effective or managed client list differs from saved configuration.' 'Review access scope before re-running STEP 14.'
-              fi
-            else
-              installer_validation_item OK NFS-EXPORT 'NFS export directory has an active /etc/exports declaration.'
-            fi
-          fi
-          local permissions=''
-          permissions=$(stat -c '%U:%G %a' "${export_dir}" 2>/dev/null) || permissions=''
-          if [[ "${permissions}" == 'stellar:stellar 755' ]]; then
-            installer_validation_item OK NFS-PERMISSIONS 'Backup export ownership and permissions match installation defaults.'
-          else
-            installer_validation_item WARN NFS-PERMISSIONS "Backup export permissions differ from expected stellar:stellar 755 (actual: ${permissions:-unknown})."
-          fi
-        fi
+      if command -v dp_minio_validation >/dev/null; then
+        dp_minio_validation
       else
-        installer_validation_item INFO NFS 'Optional NFS backup service is not installed.'
+        installer_validation_item INFO MINIO 'Optional MinIO validation is unavailable.'
       fi
       ;;
     aio-sensor)
@@ -2057,11 +2027,6 @@ load_config() {
   : "${DL_DISK_GB:=500}"
   : "${DA_DISK_GB:=500}"
 
-  # NFS backup (STEP 14) — DP configuration backup only
-  : "${NFS_BACKUP_EXPORT_DIR:=/stellarcyber}"
-  : "${NFS_BACKUP_ALLOWED_CLIENT:=192.168.122.2}"
-  : "${NFS_BACKUP_ALLOWED_CLIENT_CIDR:=192.168.122.2/24}"
-  : "${NFS_BACKUP_CLIENT_MODE:=single}"
 
   # MGT network (STEP 03)
   : "${MGT_IP_ADDR:=}"
@@ -2094,21 +2059,12 @@ save_config() {
   esc_mgt_redundancy_mode=${MGT_REDUNDANCY_MODE//\"/\\\"}
   esc_mgt_active_nic=${MGT_ACTIVE_NIC//\"/\\\"}
   esc_mgt_passive_nic=${MGT_PASSIVE_NIC//\"/\\\"}
-  local esc_nfs_export_dir esc_nfs_allowed_client esc_nfs_allowed_cidr esc_nfs_client_mode
-  esc_nfs_export_dir=${NFS_BACKUP_EXPORT_DIR//\"/\\\"}
-  esc_nfs_allowed_client=${NFS_BACKUP_ALLOWED_CLIENT//\"/\\\"}
-  esc_nfs_allowed_cidr=${NFS_BACKUP_ALLOWED_CLIENT_CIDR//\"/\\\"}
-  esc_nfs_client_mode=${NFS_BACKUP_CLIENT_MODE//\"/\\\"}
 
   # VM configuration values (set defaults if not already set)
   dp_apply_resource_defaults
   : "${DL_DISK_GB:=500}"
   : "${DA_DISK_GB:=500}"
 
-  : "${NFS_BACKUP_EXPORT_DIR:=/stellarcyber}"
-  : "${NFS_BACKUP_ALLOWED_CLIENT:=192.168.122.2}"
-  : "${NFS_BACKUP_ALLOWED_CLIENT_CIDR:=192.168.122.2/24}"
-  : "${NFS_BACKUP_CLIENT_MODE:=single}"
 
   : "${MGT_REDUNDANCY_MODE:=single}"
   : "${MGT_BOND_NAME:=mgt}"
@@ -2211,11 +2167,6 @@ DA_VCPUS=${DA_VCPUS}
 DA_MEMORY_GB=${DA_MEMORY_GB}
 DA_DISK_GB=${DA_DISK_GB}
 
-# NFS backup (STEP 14)
-NFS_BACKUP_EXPORT_DIR="${esc_nfs_export_dir}"
-NFS_BACKUP_ALLOWED_CLIENT="${esc_nfs_allowed_client}"
-NFS_BACKUP_ALLOWED_CLIENT_CIDR="${esc_nfs_allowed_cidr}"
-NFS_BACKUP_CLIENT_MODE="${esc_nfs_client_mode}"
 EOF
   then
     rm -f -- "$config_tmp"
@@ -2329,10 +2280,6 @@ save_config_var() {
     MGT_EFFECTIVE_IFNAME) ;; # Ignore, always "mgt"
     CLTR0_EFFECTIVE_IFNAME) ;; # Ignore, always "cltr0"
     HOST_EFFECTIVE_IFNAME) ;; # Ignore, always "hostmgmt"
-    NFS_BACKUP_EXPORT_DIR) NFS_BACKUP_EXPORT_DIR="${value}" ;;
-    NFS_BACKUP_ALLOWED_CLIENT) NFS_BACKUP_ALLOWED_CLIENT="${value}" ;;
-    NFS_BACKUP_ALLOWED_CLIENT_CIDR) NFS_BACKUP_ALLOWED_CLIENT_CIDR="${value}" ;;
-    NFS_BACKUP_CLIENT_MODE) NFS_BACKUP_CLIENT_MODE="${value}" ;;
     MGT_IP_ADDR) MGT_IP_ADDR="${value}" ;;
     MGT_IP_PREFIX) MGT_IP_PREFIX="${value}" ;;
     MGT_GW) MGT_GW="${value}" ;;
@@ -2760,8 +2707,8 @@ run_step() {
     "13_install_dp_cli")
       step_13_install_dp_cli || rc=$?
       ;;
-    "14_configure_nfs_backup")
-      step_14_configure_nfs_backup || rc=$?
+    "14_configure_minio_backup")
+      step_14_configure_minio_backup || rc=$?
       ;;
     *)
       log "ERROR: Undefined STEP ID: ${step_id}"
@@ -14365,551 +14312,249 @@ EOF
 }
 
 
-# --- STEP 14 helpers (NFS backup export block) ---
-xdr_validate_nfs_ipv4() {
-  local a="${1:-}"
-  [[ -n "$a" ]] || return 1
-  [[ "$a" =~ ^(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$ ]]
-}
-
-xdr_validate_nfs_cidr() {
-  local c="${1:-}"
-  [[ -n "$c" ]] || return 1
-  [[ "$c" =~ ^(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)/([0-9]|[12][0-9]|3[0-2])$ ]]
-}
-
-xdr_nfs_normalize_clients() {
-  python3 - "$1" "$2" <<'NFS_CLIENTS_PY'
-import ipaddress, re, sys
-mode, raw = sys.argv[1:]
+# --- STEP 14: MinIO S3 backup storage ---
+dp_minio_settings_valid() {
+  python3 - "$@" <<'PY_MINIO_SETTINGS'
+import ipaddress,re,sys
 try:
-    if mode == "cidr":
-        if not re.fullmatch(r"[0-9.]+/[0-9]{1,2}", raw): raise ValueError("Invalid CIDR")
-        values = [str(ipaddress.IPv4Network(raw, strict=False))]
-    elif mode in ("single", "multi"):
-        if not re.fullmatch(r"[0-9., \t]+", raw): raise ValueError("Invalid IPv4 list")
-        tokens = raw.replace(",", " ").split()
-        if not tokens or len(tokens) > 64 or (mode == "single" and len(tokens) != 1):
-            raise ValueError("Invalid client count")
-        values = [str(ipaddress.IPv4Address(x)) for x in tokens]
-        if len(values) != len(set(values)): raise ValueError("Duplicate client")
-    else: raise ValueError("Unknown mode")
-    print(" ".join(values))
-except ValueError:
-    sys.exit(1)
-NFS_CLIENTS_PY
+    ip,scheme,bucket,region=sys.argv[1:]
+    ip=ipaddress.IPv4Address(ip)
+    if not any(ip in ipaddress.IPv4Network(n) for n in ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16")): raise ValueError()
+    if scheme not in ("http","https"): raise ValueError()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]",bucket): raise ValueError()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}",region): raise ValueError()
+except ValueError: sys.exit(1)
+PY_MINIO_SETTINGS
 }
 
-xdr_nfs_export_line() {
-  local root="$1" clients="$2" client normalized
-  [[ "$root" =~ ^/[a-zA-Z0-9_./-]+$ && "$root" != / && "$root" != *..* ]] || return 1
-  if [[ "$clients" == */* ]]; then
-    normalized=$(xdr_nfs_normalize_clients cidr "$clients") || return 1
-  else
-    normalized=$(xdr_nfs_normalize_clients multi "$clients") || return 1
+dp_minio_policy() {
+  python3 - "$1" <<'PY_MINIO_POLICY'
+import json,re,sys
+b=sys.argv[1]
+if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]",b): sys.exit(1)
+arn="arn:aws:s3:::"+b
+print(json.dumps({"Version":"2012-10-17","Statement":[
+    {"Effect":"Allow","Action":["s3:ListBucket"],"Resource":[arn]},
+    {"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject"],"Resource":[arn+"/*"]}
+]}))
+PY_MINIO_POLICY
+}
+
+dp_minio_artifacts_valid() {
+  python3 - "$1" <<'PY_MINIO_ARTIFACT'
+import hashlib,pathlib,re,stat,sys
+p=pathlib.Path(sys.argv[1])
+try:
+    if not p.is_absolute() or p.resolve(strict=True)!=p or not p.is_dir(): raise ValueError("unsafe artifact path")
+    for parent in (p,*p.parents):
+        st=parent.stat()
+        if st.st_uid!=0 or st.st_mode & 0o022: raise ValueError("artifact path must be root controlled")
+    def regular(name):
+        f=p/name; st=f.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_mode & 0o022 or st.st_nlink!=1:
+            raise ValueError("unsafe artifact: "+name)
+        return f
+    checks={}
+    for line in regular("SHA256SUMS").read_text().splitlines():
+        m=re.fullmatch(r"([0-9a-fA-F]{64}) [ *](minio|mc)",line)
+        if not m or m[2] in checks: raise ValueError("invalid SHA256SUMS")
+        checks[m[2]]=m[1].lower()
+    if set(checks)!={"minio","mc"}: raise ValueError("both checksums required")
+    for name,digest in checks.items():
+        h=hashlib.sha256()
+        with regular(name).open("rb") as f:
+            for block in iter(lambda:f.read(1048576),b""): h.update(block)
+        if h.hexdigest()!=digest: raise ValueError("checksum mismatch: "+name)
+except (OSError,ValueError) as e:
+    print(str(e),file=sys.stderr); sys.exit(1)
+PY_MINIO_ARTIFACT
+}
+
+dp_minio_private_file() {
+  [[ -f "$1" && ! -L "$1" && "$(stat -c '%u:%a:%h' -- "$1")" == 0:600:1 ]]
+}
+
+dp_minio_ready() {
+  curl -fsS --connect-timeout 3 --max-time 5 "$1/minio/health/ready" >/dev/null 2>&1
+}
+
+dp_minio_validation() {
+  local cfg=/etc/xdr-minio ip scheme bucket region extra
+  if [[ ! -e "$cfg" && ! -L "$cfg" && ! -e /etc/systemd/system/xdr-minio.service ]]; then
+    installer_validation_item INFO MINIO 'Optional MinIO S3 backup is not configured.'
+    return 0
   fi
-  printf '%s' "$root"
-  for client in $normalized; do
-    printf ' %s(rw,insecure,no_subtree_check,no_root_squash,sync)' "$client"
+  if [[ -L "$cfg" || "$(stat -c '%u:%a' "$cfg" 2>/dev/null)" != 0:700 ]] ||
+     ! dp_minio_private_file "$cfg/settings" || ! dp_minio_private_file "$cfg/server.env" ||
+     ! dp_minio_private_file "$cfg/connection.txt" || ! dp_minio_private_file "$cfg/setup-complete"; then
+    installer_validation_item FAIL MINIO 'MinIO setup is incomplete or credentials are not private.'
+    return 0
+  fi
+  if ! IFS='|' read -r ip scheme bucket region extra < "$cfg/settings" ||
+     [[ -n "$extra" ]] || ! dp_minio_settings_valid "$ip" "$scheme" "$bucket" "$region" ||
+     [[ "$(cat "$cfg/setup-complete")" != "$ip|$scheme|$bucket|$region" ]]; then
+    installer_validation_item FAIL MINIO 'Invalid MinIO configuration or completion record.'
+    return 0
+  fi
+  if systemctl is-active --quiet xdr-minio.service && dp_minio_ready "$scheme://$ip:9000" &&
+     [[ -x /opt/xdr-minio/bin/minio && -x /opt/xdr-minio/bin/mc && ! -L /stellarcyber-minio &&
+        "$(stat -c '%U:%G %a' /stellarcyber-minio 2>/dev/null)" == 'xdr-minio:xdr-minio 750' ]]; then
+    installer_validation_item OK MINIO 'Service readiness verified; initial S3 CRUD test recorded. DP backup not verified here.'
+  else
+    installer_validation_item FAIL MINIO 'MinIO service, storage or readiness failed.'
+  fi
+  if [[ "$scheme" == http ]]; then
+    installer_validation_item WARN MINIO-TLS 'Unencrypted HTTP; isolated trusted networks only.'
+  fi
+}
+
+
+dp_minio_install() (
+  umask 077
+  local ip="$1" scheme="$2" bucket="$3" region="$4" stage="$5"
+  local cfg=/etc/xdr-minio bin=/opt/xdr-minio/bin data=/stellarcyber-minio unit=/etc/systemd/system/xdr-minio.service
+  local endpoint="$scheme://$ip:9000" settings="$ip|$scheme|$bucket|$region"
+  local admin admin_secret access secret name free listeners tmp
+  [[ "${DRY_RUN:-1}" == 0 && "$EUID" == 0 ]] || return 1
+  dp_minio_settings_valid "$ip" "$scheme" "$bucket" "$region" || return 1
+  dp_minio_artifacts_valid "$stage" || return 1
+  ip -o -4 addr show | awk -v wanted="$ip" '{split($4,a,"/");if(a[1]==wanted)found=1}END{exit !found}' || return 1
+  for name in curl openssl python3 systemctl install ss getent useradd; do command -v "$name" >/dev/null || return 1; done
+  # Fresh server only; refuse to adopt existing accounts, service or data.
+  for name in "$cfg" /opt/xdr-minio "$unit"; do
+    [[ ! -e "$name" && ! -L "$name" ]] || { log '[ERROR] Existing MinIO installation; fresh installation refused.'; return 1; }
   done
-  printf '\n'
-}
-
-xdr_nfs_backup_detect_installed() {
-  if dpkg -s nfs-kernel-server >/dev/null 2>&1; then
-    if dpkg -s nfs-kernel-server 2>/dev/null | grep -q '^Status: install ok installed'; then
-      return 0
-    fi
+  [[ ! -L "$data" ]] || return 1
+  if [[ -e "$data" ]]; then
+    [[ -d "$data" && "$(stat -c '%u' "$data")" == 0 ]] || return 1
+    local entries
+    entries=$(find "$data" -mindepth 1 -maxdepth 1 -print -quit) || return 1
+    [[ -z "$entries" ]] || return 1
   fi
-  if systemctl status nfs-server --no-pager >/dev/null 2>&1; then
+  if getent passwd xdr-minio >/dev/null || getent group xdr-minio >/dev/null ||
+     systemctl cat xdr-minio.service >/dev/null 2>&1; then return 1; fi
+  listeners=$(ss -H -ltn) || return 1
+  if awk '{print $4}' <<< "$listeners" | grep -E ':(9000|9001)$' >/dev/null; then
+    log '[ERROR] Port 9000 or 9001 already in use.'; return 1
+  fi
+  free=$(df -Pk "$([[ -d "$data" ]] && printf '%s' "$data" || printf /)" | awk 'NR==2 {print $4}') || return 1
+  [[ "$free" =~ ^[0-9]+$ ]] && ((free >= 10485760)) || { log '[ERROR] At least 10 GiB free storage required.'; return 1; }
+  if [[ "$scheme" == https ]]; then
+    [[ -f "$stage/public.crt" && ! -L "$stage/public.crt" && "$(stat -c '%u' "$stage/public.crt")" == 0 ]] || return 1
+    dp_minio_private_file "$stage/private.key" || return 1
+    openssl x509 -in "$stage/public.crt" -noout -checkend 86400 >/dev/null 2>&1 || return 1
+    openssl x509 -in "$stage/public.crt" -noout -checkip "$ip" >/dev/null 2>&1 || return 1
+    local certkey privkey
+    certkey=$(openssl x509 -in "$stage/public.crt" -pubkey -noout) || return 1
+    privkey=$(openssl pkey -in "$stage/private.key" -pubout -passin pass:) || return 1
+    [[ "$certkey" == "$privkey" ]] || return 1
+    openssl verify -CApath /etc/ssl/certs -untrusted "$stage/public.crt" "$stage/public.crt" >/dev/null 2>&1 || return 1
+  fi
+  admin="xdradmin$(openssl rand -hex 8)" || return 1
+  admin_secret=$(openssl rand -hex 24) || return 1
+  access="xdrdp$(openssl rand -hex 8)" || return 1
+  secret=$(openssl rand -hex 24) || return 1
+  [[ "$admin" =~ ^xdradmin[0-9a-f]{16}$ && "$access" =~ ^xdrdp[0-9a-f]{16}$ &&
+     "$admin_secret" =~ ^[0-9a-f]{48}$ && "$secret" =~ ^[0-9a-f]{48}$ ]] || return 1
+  install -d -m 0700 "$cfg" || return 1
+  install -d -m 0755 "$bin" || return 1
+  install -m 0755 "$stage/minio" "$bin/minio" && install -m 0755 "$stage/mc" "$bin/mc" || return 1
+  "$bin/minio" --version >/dev/null 2>&1 && "$bin/mc" --version >/dev/null 2>&1 || return 1
+  printf '%s\n' "$settings" > "$cfg/settings" || return 1
+  printf 'MINIO_ROOT_USER=%s\nMINIO_ROOT_PASSWORD=%s\nMINIO_SITE_REGION=%s\nMINIO_BIND=%s:9000\nMINIO_BROWSER=off\n' \
+    "$admin" "$admin_secret" "$region" "$ip" > "$cfg/server.env" || return 1
+  printf 'Name: stellar-backup\nMode: Backup/Restore\nType: general_s3\nEndpoint URL: %s\nBucket: %s\nAccess Token: %s\nSecret Token: %s\nRegion: %s\n' \
+    "$endpoint" "$bucket" "$access" "$secret" "$region" > "$cfg/connection.txt" || return 1
+  useradd --system --user-group --home-dir "$data" --no-create-home --shell /usr/sbin/nologin xdr-minio || return 1
+  install -d -o xdr-minio -g xdr-minio -m 0750 "$data" || return 1
+  install -d -o root -g xdr-minio -m 0750 /opt/xdr-minio/certs || return 1
+  if [[ "$scheme" == https ]]; then
+    install -o root -g xdr-minio -m 0640 "$stage/private.key" /opt/xdr-minio/certs/private.key || return 1
+    install -o root -g xdr-minio -m 0640 "$stage/public.crt" /opt/xdr-minio/certs/public.crt || return 1
+  fi
+  tmp=$(mktemp -d "$cfg/.setup.XXXXXX") || return 1
+  trap 'rm -rf -- "$tmp"' EXIT
+  cat > "$tmp/unit" <<'MINIO_UNIT'
+[Unit]
+Description=XDR Installer MinIO S3 backup storage
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/stellarcyber-minio
+
+[Service]
+User=xdr-minio
+Group=xdr-minio
+EnvironmentFile=/etc/xdr-minio/server.env
+ExecStart=/opt/xdr-minio/bin/minio server --address ${MINIO_BIND} --console-address 127.0.0.1:9001 --certs-dir /opt/xdr-minio/certs /stellarcyber-minio
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/stellarcyber-minio
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+MINIO_UNIT
+  install -m 0644 "$tmp/unit" "$unit" || return 1
+  systemctl daemon-reload && systemctl enable --now xdr-minio.service >/dev/null 2>&1 || return 1
+  local ready=0 attempt
+  for attempt in {1..30}; do
+    if dp_minio_ready "$endpoint"; then ready=1; break; fi
+    sleep 2
+  done
+  ((ready)) || { log '[ERROR] MinIO readiness failed; check service and TLS trust.'; return 1; }
+  local mc="$bin/mc" admin_url dp_url probe readback='' probe_ok=0
+  admin_url="$scheme://$admin:$admin_secret@$ip:9000"
+  dp_url="$scheme://$access:$secret@$ip:9000"
+  export MC_CONFIG_DIR="$tmp/mc"
+  dp_minio_policy "$bucket" > "$tmp/policy.json" || return 1
+  MC_HOST_xdradmin="$admin_url" "$mc" mb --region "$region" "xdradmin/$bucket" >/dev/null 2>&1 || return 1
+  MC_HOST_xdradmin="$admin_url" "$mc" anonymous set none "xdradmin/$bucket" >/dev/null 2>&1 || return 1
+  MC_HOST_xdradmin="$admin_url" "$mc" admin policy create xdradmin stellar-backup-only "$tmp/policy.json" >/dev/null 2>&1 || return 1
+  MC_HOST_xdradmin="$admin_url" "$mc" admin user add xdradmin "$access" "$secret" >/dev/null 2>&1 || return 1
+  MC_HOST_xdradmin="$admin_url" "$mc" admin policy attach xdradmin stellar-backup-only --user "$access" >/dev/null 2>&1 || return 1
+  probe="xdr-installer-probe-$(openssl rand -hex 16)" || return 1
+  printf '%s\n' "$probe" > "$tmp/probe" || return 1
+  MC_HOST_xdrdp="$dp_url" "$mc" ls "xdrdp/$bucket" >/dev/null 2>&1 || return 1
+  MC_HOST_xdrdp="$dp_url" "$mc" cp "$tmp/probe" "xdrdp/$bucket/$probe" >/dev/null 2>&1 || return 1
+  if readback=$(MC_HOST_xdrdp="$dp_url" "$mc" cat "xdrdp/$bucket/$probe" 2>/dev/null) && [[ "$readback" == "$probe" ]]; then probe_ok=1; fi
+  MC_HOST_xdrdp="$dp_url" "$mc" rm "xdrdp/$bucket/$probe" >/dev/null 2>&1 || {
+    log "[ERROR] Probe cleanup failed: $bucket/$probe"; return 1;
+  }
+  ((probe_ok)) || return 1
+  printf '%s\n' "$settings" > "$cfg/setup-complete" || return 1
+  log '[SUCCESS] MinIO readiness and dedicated DP account LIST/PUT/GET/DELETE verified.'
+)
+
+step_14_configure_minio_backup() {
+  local ip scheme bucket region stage default_ip
+  default_ip=$(ip -o -4 addr show dev virbr0 2>/dev/null | awk 'NR==1 {split($4,a,"/");print a[1]}') || default_ip=''
+  ip=$(whiptail_inputbox 'STEP 14 - S3 bind address' 'Enter private KVM host IPv4 reachable by all required DP nodes.' "${default_ip:-192.168.122.1}") || return 2
+  scheme=$(whiptail --title 'STEP 14 - Transport' --default-item https --menu 'HTTPS recommended; HTTP for isolated trusted networks only.' 15 80 2 https 'Trusted certificate required' http 'Unencrypted' 3>&1 1>&2 2>&3) || return 2
+  bucket=$(whiptail_inputbox 'STEP 14 - Bucket' 'Enter a dedicated lowercase bucket name.' stellar-backup) || return 2
+  region=$(whiptail_inputbox 'STEP 14 - Region' 'Enter S3 region.' us-east-1) || return 2
+  stage=$(whiptail_inputbox 'STEP 14 - Artifacts' 'Stage trusted minio, mc and SHA256SUMS. HTTPS also requires public.crt and private.key (0600), trusted by host and DP with bind IP SAN.' /root/xdr-installer/minio-artifacts 16 90) || return 2
+  if ! dp_minio_settings_valid "$ip" "$scheme" "$bucket" "$region"; then
+    whiptail_msgbox 'STEP 14 - Invalid settings' 'Use private IPv4, lowercase bucket (3-63 characters), and valid region.'
+    return 1
+  fi
+  if ! whiptail_yesno 'STEP 14 - Confirm fresh MinIO install' "Endpoint: $scheme://$ip:9000\nBucket: $bucket\nRegion: $region\nData: /stellarcyber-minio\nUse a dedicated empty mounted filesystem if possible. Verify capacity and ACLs. Fresh installation only.\nContinue?"; then return 2; fi
+  if [[ "$scheme" == http ]] && ! whiptail_yesno 'STEP 14 - HTTP WARNING' 'Backup data is unencrypted in transit. Proceed on isolated trusted network only?'; then return 2; fi
+  if [[ "${DRY_RUN:-1}" == 1 ]]; then
+    whiptail_msgbox 'STEP 14 - DRY RUN' 'Would install verified MinIO binaries, create private bucket/account and test S3 operations. No changes applied.'
     return 0
   fi
-  if systemctl cat nfs-server.service >/dev/null 2>&1; then
-    return 0
+  if ! dp_minio_install "$ip" "$scheme" "$bucket" "$region" "$stage"; then
+    log '[ERROR] STEP 14 incomplete. DP backup registration not performed.'
+    whiptail_msgbox 'STEP 14 - MinIO setup failed' 'Review installer log and journalctl -u xdr-minio. Partial installation requires administrator review; existing data will not be overwritten.'
+    return 1
   fi
-  return 1
-}
-
-xdr_nfs_backup_write_exports_block() {
-  local export_root="$1" client="$2" exports_path="${3:-/etc/exports}" line
-  line=$(xdr_nfs_export_line "$export_root" "$client") || return 1
-  python3 - "$exports_path" "$line" <<'NFS_EXPORTS_PY'
-import os, pathlib, stat, sys, tempfile
-p = pathlib.Path(sys.argv[1]); line = sys.argv[2]
-begin, end = "# XDR_NFS_BACKUP_BEGIN", "# XDR_NFS_BACKUP_END"
-meta = p.lstat() if p.exists() or p.is_symlink() else None
-if meta and (not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1):
-    raise SystemExit("Unsafe exports file")
-old = p.read_text() if meta else ""
-lines = old.splitlines()
-a = [i for i,v in enumerate(lines) if v == begin]
-b = [i for i,v in enumerate(lines) if v == end]
-if len(a) != len(b) or len(a) > 1 or (a and a[0] >= b[0]):
-    raise SystemExit("Malformed managed exports block")
-if a:
-    lines[a[0]:b[0]+1] = [begin,line,end]
-else:
-    lines.extend(["",begin,line,end])
-fd, tmp = tempfile.mkstemp(prefix=".xdr-exports-",dir=p.parent)
-try:
-    with os.fdopen(fd,"w") as f:
-        os.fchmod(f.fileno(),stat.S_IMODE(meta.st_mode) if meta else 0o644)
-        if meta: os.fchown(f.fileno(),meta.st_uid,meta.st_gid)
-        f.write("\n".join(lines)+"\n")
-        f.flush();os.fsync(f.fileno())
-    os.replace(tmp,p)
-finally:
-    if os.path.exists(tmp):os.unlink(tmp)
-NFS_EXPORTS_PY
-}
-
-# Lines in /etc/exports outside XDR marker block that still export export_root (legacy/unmanaged)
-xdr_nfs_unmanaged_export_line_count() {
-  local export_root="${1:-/stellarcyber}"
-  local f="/etc/exports"
-  [[ -f "${f}" ]] || { echo 0; return 0; }
-  awk -v root="${export_root}" '
-    BEGIN { c = 0 }
-    /# XDR_NFS_BACKUP_BEGIN/ { skip=1; next }
-    /# XDR_NFS_BACKUP_END/ { skip=0; next }
-    skip == 1 { next }
-    /^[[:space:]]*$/ { next }
-    /^[[:space:]]*#/ { next }
-    {
-      line=$0
-      sub(/#.*/, "", line)
-      sub(/^[[:space:]]+/, "", line)
-      if (line == "") next
-      if (index(line, root) == 1) {
-        rest = substr(line, length(root) + 1)
-        if (rest == "" || rest ~ /^[[:space:]]/ || rest ~ /^\(/)
-          c++
-      }
-    }
-    END { print c + 0 }
-  ' "${f}"
-}
-
-xdr_nfs_verify_managed_block() {
-  local export_root="$1" client="$2" f="${3:-/etc/exports}" expected actual
-  expected=$(xdr_nfs_export_line "$export_root" "$client") || return 1
-  [[ -f "$f" ]] || return 1
-  actual=$(awk '
-    $0=="# XDR_NFS_BACKUP_BEGIN" {if (++n != 1 || inside) exit 1; inside=1; next}
-    $0=="# XDR_NFS_BACKUP_END" {if (!inside) exit 1; inside=0; ends++;next}
-    inside {print}
-    END {if (inside || n!=1 || ends!=1) exit 1}
-  ' "$f") || return 1
-  [[ "$actual" == "$expected" ]]
-}
-
-xdr_nfs_post_apply_verify_ok() {
-  local export_root="$1" clients="$2" out
-  out=$(exportfs -v 2>&1) || return 1
-  python3 - "$export_root" "$clients" "$out" <<'NFS_EFFECTIVE_PY' || return 1
-import ipaddress,sys
-root, raw, out = sys.argv[1:]
-def canonical(v):
-    if "/" in v:
-        n=ipaddress.IPv4Network(v,strict=False)
-        return str(n.network_address) if n.prefixlen==32 else str(n)
-    return str(ipaddress.IPv4Address(v))
-expected={canonical(x) for x in raw.split()}
-found=set(); current=None
-for line in out.splitlines():
-    fields=line.split()
-    if not fields: continue
-    if fields[0].startswith("/"):
-        current=fields.pop(0)
-    if current!=root: continue
-    for token in fields:
-        if "(" not in token: continue
-        client,opts=token.split("(",1)
-        try: found.add(canonical(client))
-        except ValueError: sys.exit(1)
-        if "rw" not in opts.rstrip(")").split(","):sys.exit(1)
-if found!=expected:sys.exit(1)
-NFS_EFFECTIVE_PY
-  [[ -d "${export_root}" ]] || return 1
-  local ug ma
-  ug=$(stat -c '%U:%G' "${export_root}" 2>/dev/null) || return 1
-  ma=$(stat -c '%a' "${export_root}" 2>/dev/null) || return 1
-  [[ "${ug}" == "stellar:stellar" ]] || return 1
-  [[ "${ma}" == "755" ]] || return 1
+  whiptail_msgbox 'STEP 14 - MinIO ready' "S3 LIST/PUT/GET/DELETE passed.\nDP: System > Data Management > Snapshot Storage Configuration > Add External Storage.\nMode: Backup/Restore; Type: general_s3.\nEndpoint: $scheme://$ip:9000\nBucket: $bucket\nRegion: $region\nAccess/Secret Tokens: root-only /etc/xdr-minio/connection.txt.\nRegister and verify actual DP backup/restore separately." 23 90
   return 0
 }
 
-###############################################################################
-# STEP 14 – Configure NFS backup server (DP configuration backup only)
-###############################################################################
-step_14_configure_nfs_backup() {
-  local STEP_ID="14_configure_nfs_backup"
-  local STEP_NAME="14. Configure NFS backup server (DP configuration backup only)"
-  local _DRY="${DRY_RUN:-0}"
-  _DRY="${_DRY//\"/}"
-
-  echo "[$(date '+%Y-%m-%d %H:%M:%S')] ===== STEP START: ${STEP_ID} - ${STEP_NAME} ====="
-  echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 14] Configuring NFS backup server (DP configuration backup only)"
-
-  if type load_config >/dev/null 2>&1; then
-    load_config || true
-  fi
-
-  local export_dir_default="${NFS_BACKUP_EXPORT_DIR:-/stellarcyber}"
-
-  local confirm_msg
-  if [[ "${_DRY}" -eq 1 ]]; then
-    confirm_msg="STEP 14: Configure NFS backup server (DP configuration backup only)
-
-This NFS server is intended ONLY for Stellar Cyber DP configuration backup.
-It must NOT be used for data backup.
-
-You will choose how clients may access this export:
-  • Single IP (recommended — only one host, e.g. DL-master), or
-  • CIDR range (multiple hosts on a subnet), or\n  • Multiple specific IPv4 addresses (remote KVM host and local DL VM)
-
-Then the installer would (simulation only):
-  • Install nfs-kernel-server if it is not already installed
-  • Ensure ${export_dir_default} exists with mode 755 and owner stellar:stellar (every run)
-  • Update only the XDR marker block in /etc/exports (other lines are not modified)
-  • Run exportfs -ra and sudo systemctl restart nfs-server
-
-⚠️  DRY RUN MODE: No packages, files, or services will be changed. You will still see the same prompts and a summary.
-
-Do you want to continue?"
-  else
-    confirm_msg="STEP 14: Configure NFS backup server (DP configuration backup only)
-
-This NFS server is intended ONLY for Stellar Cyber DP configuration backup.
-It must NOT be used for data backup.
-
-You will choose how clients may access this export:
-  • Single IP (recommended — only one host, e.g. DL-master), or
-  • CIDR range (multiple hosts on a subnet), or\n  • Multiple specific IPv4 addresses (remote KVM host and local DL VM)
-
-This step will then:
-  • Install nfs-kernel-server if it is not already installed
-  • Ensure ${export_dir_default}: mkdir/chmod 755/chown stellar:stellar every run (requires local user/group stellar)
-  • Update only the XDR marker block in /etc/exports (other exports are left unchanged)
-  • Run exportfs -ra and sudo systemctl restart nfs-server
-
-Do you want to continue?"
-  fi
-
-  local dialog_dims
-  dialog_dims=$(calc_dialog_size 22 90)
-  local dialog_height dialog_width
-  read -r dialog_height dialog_width <<< "${dialog_dims}"
-  local centered_intro
-  centered_intro=$(center_message "${confirm_msg}")
-
-  set +e
-  whiptail --title "STEP 14 Execution Confirmation" \
-    --yesno "${centered_intro}" "${dialog_height}" "${dialog_width}"
-  local intro_rc=$?
-  set -e
-  if [[ ${intro_rc} -ne 0 ]]; then
-    log "User canceled STEP 14 execution."
-    return 2
-  fi
-  log "[STEP 14] User confirmed execution (DRY_RUN=${_DRY})."
-
-  local nfs_was_installed=0
-  if xdr_nfs_backup_detect_installed; then
-    nfs_was_installed=1
-    log "[STEP 14] nfs-kernel-server / nfs-server already present — skipping apt install on this run."
-    local nfs_status_dims
-    nfs_status_dims=$(calc_dialog_size 16 85)
-    local nfs_status_h nfs_status_w
-    read -r nfs_status_h nfs_status_w <<< "${nfs_status_dims}"
-    local nfs_status_msg
-    nfs_status_msg="NFS server already installed
-
-The nfs-kernel-server package or nfs-server service is already present on this host.
-
-This run will:
-  • Skip apt install
-  • Ask only for allowed client (Single IP, CIDR or multiple IPs)
-  • Refresh the XDR block in /etc/exports for ${export_dir_default}
-  • Run exportfs -ra and sudo systemctl restart nfs-server
-
-Press OK to select client access."
-    whiptail_msgbox "STEP 14 - NFS status" "${nfs_status_msg}" "${nfs_status_h}" "${nfs_status_w}"
-  fi
-
-  local menu_dims
-  menu_dims=$(calc_menu_size 3 80 8)
-  local menu_height menu_width menu_list_height
-  read -r menu_height menu_width menu_list_height <<< "${menu_dims}"
-  local centered_mode
-  centered_mode=$(center_menu_message "Choose who may mount this NFS export:\n\n• Single IP — one host only (more restrictive)\n• CIDR range — any host in that network\n• Multiple IPs — exact addresses only\n" "${menu_height}")
-
-  local mode_choice
-  set +e
-  mode_choice=$(whiptail --title "STEP 14 - Allowed client mode" \
-    --menu "${centered_mode}" \
-    "${menu_height}" "${menu_width}" "${menu_list_height}" \
-    "1" "Single IP (recommended - more secure)" \
-    "2" "CIDR range" \
-    "3" "Multiple specific IPv4 addresses" \
-    3>&1 1>&2 2>&3)
-  local mode_rc=$?
-  set -e
-  if [[ ${mode_rc} -ne 0 ]] || [[ -z "${mode_choice}" ]]; then
-    log "User canceled STEP 14 (mode selection)."
-    return 2
-  fi
-
-  local input_val=""
-  local input_default=""
-  local input_title=""
-  local input_msg=""
-
-  local selected_mode selected_client
-  if [[ "$mode_choice" == 3 ]]; then
-    selected_mode=multi
-    input_default="$NFS_BACKUP_ALLOWED_CLIENT"
-    while true; do
-      input_val=$(whiptail_inputbox "STEP 14 - Allowed client IPs" "Enter specific IPv4 addresses separated by spaces or commas.\nExample: 10.20.7.99 192.168.122.2" "$input_default" 14 80) || return 2
-      if selected_client=$(xdr_nfs_normalize_clients multi "$input_val"); then break; fi
-      whiptail_msgbox "STEP 14 - Input validation" "Enter unique, valid IPv4 addresses only." 12 75
-    done
-  elif [[ "$mode_choice" == 1 ]]; then
-    selected_mode=single
-    input_title="STEP 14 - Allowed client (IPv4)"
-    input_msg="Enter the IPv4 address that is allowed to mount this export (typically the DL-master VM on the default network).\n\nExample: 192.168.122.2"
-    input_default="${NFS_BACKUP_ALLOWED_CLIENT:-192.168.122.2}"
-    while true; do
-      set +e
-      input_val="$(whiptail_inputbox "${input_title}" "${input_msg}" "${input_default}" 14 80)"
-      local in_rc=$?
-      set -e
-      if [[ ${in_rc} -ne 0 ]]; then
-        log "User canceled STEP 14 (client input)."
-        return 2
-      fi
-      input_val="${input_val//$'\r'/}"
-      input_val="${input_val#"${input_val%%[![:space:]]*}"}"
-      input_val="${input_val%"${input_val##*[![:space:]]}"}"
-      if [[ -z "${input_val}" ]]; then
-        whiptail_msgbox "STEP 14 - Input validation" "The address must not be empty.\n\nEnter a valid IPv4 address (four decimal octets)." 11 72
-        continue
-      fi
-      if selected_client=$(xdr_nfs_normalize_clients single "$input_val"); then
-        break
-      fi
-      whiptail_msgbox "STEP 14 - Input validation" "Invalid IPv4 address.\n\nUse four decimal numbers separated by dots (example: 192.168.122.2)." 13 75
-    done
-  elif [[ "$mode_choice" == 2 ]]; then
-    selected_mode=cidr
-    input_title="STEP 14 - Allowed network (CIDR)"
-    input_msg="Enter an IPv4 network in CIDR notation. Any host in this range may mount the export (less restrictive than a single IP).\n\nExample: 192.168.122.0/24"
-    input_default="${NFS_BACKUP_ALLOWED_CLIENT_CIDR:-192.168.122.2/24}"
-    while true; do
-      set +e
-      input_val="$(whiptail_inputbox "${input_title}" "${input_msg}" "${input_default}" 14 80)"
-      local in_rc2=$?
-      set -e
-      if [[ ${in_rc2} -ne 0 ]]; then
-        log "User canceled STEP 14 (CIDR input)."
-        return 2
-      fi
-      input_val="${input_val//$'\r'/}"
-      input_val="${input_val#"${input_val%%[![:space:]]*}"}"
-      input_val="${input_val%"${input_val##*[![:space:]]}"}"
-      if [[ -z "${input_val}" ]]; then
-        whiptail_msgbox "STEP 14 - Input validation" "The value must not be empty.\n\nEnter IPv4/CIDR (example: 192.168.122.0/24)." 11 75
-        continue
-      fi
-      if selected_client=$(xdr_nfs_normalize_clients cidr "$input_val"); then
-        break
-      fi
-      whiptail_msgbox "STEP 14 - Input validation" "Invalid IPv4/CIDR format.\n\nUse address/prefix (examples: 192.168.122.2/24 or 192.168.122.0/24)." 13 78
-    done
-  else
-    return 2
-  fi
-
-  local export_dir="$export_dir_default"
-  local exp_client="$selected_client" mode_label
-  case "$selected_mode" in
-    single) mode_label="Single IP" ;;
-    cidr) mode_label="CIDR" ;;
-    multi) mode_label="Multiple IPs" ;;
-    *) return 1 ;;
-  esac
-  xdr_nfs_export_line "$export_dir" "$exp_client" >/dev/null || return 1
-
-  local nfs_installed_summary="NO"
-  if xdr_nfs_backup_detect_installed; then
-    nfs_installed_summary="YES"
-  fi
-
-  if [[ "${_DRY}" -eq 1 ]]; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 14] [DRY-RUN] Simulating: apt / directory / exports / exportfs / nfs-server restart (no changes applied)"
-    log "[DRY-RUN] Would run: sudo apt update && sudo apt install -y nfs-kernel-server (if NFS not already installed)"
-    log "[DRY-RUN] Would verify local user/group stellar before chown on ${export_dir}"
-    log "[DRY-RUN] Would run: sudo mkdir -p ${export_dir} && sudo chmod 755 ${export_dir} && sudo chown stellar:stellar ${export_dir} (every run)"
-    log "[DRY-RUN] Would verify XDR managed export line in /etc/exports after write"
-    log "[DRY-RUN] Would warn if unmanaged legacy lines for ${export_dir} exist outside marker block"
-    log "[DRY-RUN] Would update /etc/exports XDR marker block: ${export_dir} → client ${exp_client}"
-    log "[DRY-RUN] Would run: sudo exportfs -ra && sudo systemctl restart nfs-server"
-    log "[DRY-RUN] Would verify exportfs -v, mode 755, ownership stellar:stellar after apply"
-    log "[DRY-RUN] STEP 14 completed in simulation — no system changes applied."
-
-    local dry_summary
-    dry_summary="STEP 14: NFS backup configuration (DRY RUN) — simulation complete
-
-✅ Review summary (nothing was changed on disk):
-  • NFS server currently detected: ${nfs_installed_summary}
-  • Export directory (configured): ${export_dir}
-  • Allowed client for export: ${exp_client}
-  • Access mode: ${mode_label}
-
-⚠️ Important:
-  This NFS is ONLY for DP configuration backup.
-  Data backup is NOT supported.
-
-💡 Next step:
-  Set DRY_RUN=0 in Configuration, then run STEP 14 again to apply these settings."
-
-    local dry_dims
-    dry_dims=$(calc_dialog_size 22 90)
-    local dry_dh dry_dw
-    read -r dry_dh dry_dw <<< "${dry_dims}"
-    whiptail_msgbox "STEP 14 – NFS backup (DRY RUN)" "${dry_summary}" "${dry_dh}" "${dry_dw}"
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ===== STEP END:   ${STEP_ID} - 14. Configure NFS backup server (DP configuration backup only) ====="
-    echo
-    return 0
-  fi
-
-  if [[ "${nfs_was_installed}" -eq 0 ]]; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 14] First-time path: installing nfs-kernel-server"
-    log "[STEP 14] Running: sudo apt update && sudo apt install -y nfs-kernel-server"
-    if ! sudo apt update; then
-      echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 14] ERROR: sudo apt update failed" | tee -a "${LOG_FILE}"
-      whiptail_msgbox "STEP 14 - Error" "apt update failed.\nCheck ${LOG_FILE} for details." 12 80
-      return 1
-    fi
-    if ! sudo apt install -y nfs-kernel-server; then
-      echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 14] ERROR: apt install nfs-kernel-server failed" | tee -a "${LOG_FILE}"
-      whiptail_msgbox "STEP 14 - Error" "Failed to install nfs-kernel-server.\nCheck ${LOG_FILE} for details." 12 80
-      return 1
-    fi
-  fi
-
-  if ! getent passwd stellar >/dev/null 2>&1 || ! getent group stellar >/dev/null 2>&1; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 14] ERROR: local user or group 'stellar' does not exist (required for export directory ownership)" | tee -a "${LOG_FILE}"
-    whiptail_msgbox "STEP 14 - Error" "Local user/group 'stellar' was not found on this host.\n\nCannot set ownership on ${export_dir}.\nCreate the stellar user/group (or complete prior steps) and rerun STEP 14." 16 85
-    return 1
-  fi
-
-  echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 14] Ensuring export directory ${export_dir} (mode 755, owner stellar:stellar) every run"
-  log "[STEP 14] sudo mkdir -p ${export_dir} && chmod 755 && chown stellar:stellar"
-  if ! sudo mkdir -p "${export_dir}"; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 14] ERROR: mkdir failed for ${export_dir}" | tee -a "${LOG_FILE}"
-    whiptail_msgbox "STEP 14 - Error" "Failed to create ${export_dir}." 12 75
-    return 1
-  fi
-  if ! sudo chmod 755 "${export_dir}"; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 14] ERROR: chmod failed for ${export_dir}" | tee -a "${LOG_FILE}"
-    return 1
-  fi
-  if ! sudo chown stellar:stellar "${export_dir}"; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 14] ERROR: chown stellar:stellar failed for ${export_dir}" | tee -a "${LOG_FILE}"
-    whiptail_msgbox "STEP 14 - Error" "chown stellar:stellar failed on ${export_dir}." 12 75
-    return 1
-  fi
-
-  echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 14] Updating /etc/exports (XDR_NFS_BACKUP_* marker block only; other lines unchanged)"
-  log "[STEP 14] Writing client ${exp_client} for export ${export_dir} into /etc/exports (marker block)"
-  if ! xdr_nfs_backup_write_exports_block "${export_dir}" "${exp_client}"; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 14] ERROR: failed to update /etc/exports" | tee -a "${LOG_FILE}"
-    whiptail_msgbox "STEP 14 - Error" "Failed to update /etc/exports." 12 75
-    return 1
-  fi
-
-  if ! xdr_nfs_verify_managed_block "${export_dir}" "${exp_client}"; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 14] ERROR: managed XDR export line missing or incorrect in /etc/exports" | tee -a "${LOG_FILE}"
-    whiptail_msgbox "STEP 14 - Error" "Verification failed: the XDR marker block does not contain the expected export line.\n\nExpected:\n$(xdr_nfs_export_line "$export_dir" "$exp_client")\n\nCheck ${LOG_FILE}." 18 88
-    return 1
-  fi
-  log "[STEP 14] Managed /etc/exports block verified (expected export line present)"
-
-  local unmanaged_n
-  unmanaged_n=$(xdr_nfs_unmanaged_export_line_count "${export_dir}")
-  if [[ "${unmanaged_n}" -gt 0 ]]; then
-    log "[WARN] [STEP 14] Found ${unmanaged_n} unmanaged legacy export line(s) for ${export_dir} outside # XDR_NFS_BACKUP_* markers (may cause exportfs warnings)"
-    local leg_dims
-    leg_dims=$(calc_dialog_size 18 88)
-    local leg_h leg_w
-    read -r leg_h leg_w <<< "${leg_dims}"
-    whiptail_msgbox "STEP 14 - Legacy /etc/exports" "Unmanaged entries for ${export_dir} were found outside the XDR marker block (${unmanaged_n} line(s)).\n\nThese legacy lines are not removed automatically. They may cause exportfs warnings or conflicts.\n\nReview /etc/exports manually if needed. Continuing with exportfs and nfs-server restart." "${leg_h}" "${leg_w}"
-  fi
-
-  echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 14] Applying exports: sudo exportfs -ra"
-  if ! sudo exportfs -ra; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 14] ERROR: exportfs -ra failed" | tee -a "${LOG_FILE}"
-    whiptail_msgbox "STEP 14 - Error" "exportfs -ra failed.\nCheck NFS configuration and logs." 12 80
-    return 1
-  fi
-
-  echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 14] Restarting NFS: sudo systemctl restart nfs-server"
-  if ! sudo systemctl restart nfs-server; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 14] ERROR: systemctl restart nfs-server failed" | tee -a "${LOG_FILE}"
-    whiptail_msgbox "STEP 14 - Error" "systemctl restart nfs-server failed." 12 75
-    return 1
-  fi
-
-  if ! xdr_nfs_post_apply_verify_ok "$export_dir" "$exp_client"; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 14] ERROR: post-apply verification failed (${export_dir} missing, wrong mode/owner, or not listed in exportfs -v)" | tee -a "${LOG_FILE}"
-    whiptail_msgbox "STEP 14 - Error" "Post-apply verification failed.\n\nExpected after this step:\n  • ${export_dir} exists\n  • mode 755, owner/group stellar:stellar\n  • exportfs -v lists ${export_dir}\n\nCheck ${LOG_FILE} and journalctl -u nfs-server." 18 88
-    return 1
-  fi
-  log "[STEP 14] Post-apply verification passed (exact clients, exportfs -v, mode 755, stellar:stellar)"
-  NFS_BACKUP_CLIENT_MODE="$selected_mode"
-  if [[ "$selected_mode" == cidr ]]; then
-    NFS_BACKUP_ALLOWED_CLIENT_CIDR="$exp_client"
-  else
-    NFS_BACKUP_ALLOWED_CLIENT="$exp_client"
-  fi
-  save_config || return 1
-
-  if xdr_nfs_backup_detect_installed; then
-    nfs_installed_summary="YES"
-  else
-    nfs_installed_summary="NO"
-  fi
-
-  if type mark_step_done >/dev/null 2>&1; then
-    mark_step_done "${STEP_ID}"
-  fi
-
-  local completion_msg
-  completion_msg="STEP 14: NFS Backup Server Configuration Completed
-
-✅ Configuration summary:
-  • NFS server installed / active: ${nfs_installed_summary}
-  • Export directory: ${export_dir} (mode 755, stellar:stellar; re-applied every run)
-  • Allowed client (export): ${exp_client}
-  • Access mode: ${mode_label}
-  • /etc/exports XDR block written and verified; exportfs -ra; nfs-server restarted; post-apply checks passed
-
-⚠️ Important:
-  This NFS is ONLY for DP configuration backup.
-  Data backup is NOT supported.
-
-💡 Note:
-  Use this share only as documented for Stellar Cyber DP configuration backup from the allowed client(s)."
-
-  dialog_dims=$(calc_dialog_size 22 90)
-  read -r dialog_height dialog_width <<< "${dialog_dims}"
-  whiptail_msgbox "STEP 14 - Configuration Complete" "${completion_msg}" "${dialog_height}" "${dialog_width}"
-
-  echo "[$(date '+%Y-%m-%d %H:%M:%S')] ===== STEP END:   ${STEP_ID} - 14. Configure NFS backup server (DP configuration backup only) ====="
-  echo
-  return 0
-}
 
 
 menu_config() {
@@ -15323,7 +14968,7 @@ show_usage_help() {
 ┌─────────────────────────────────────────────────────────────┐
 │ 4. Full Configuration Validation                            │
 │    → Comprehensive system validation                         │
-│    → Checks: KVM, VMs, network, SR-IOV, storage, NFS backup  │
+│    → Checks: KVM, VMs, network, SR-IOV, storage, MinIO S3 backup  │
 │    → Displays errors and warnings with detailed logs         │
 └─────────────────────────────────────────────────────────────┘
 
@@ -15376,40 +15021,24 @@ Step-by-Step Process:
    STEP 11 → DA-master VM deployment
    STEP 12 → SR-IOV VF passthrough + CPU affinity
    STEP 13 → DP Appliance CLI installation
-   STEP 14 → NFS backup server (DP configuration backup only)
+   STEP 14 → MinIO S3 backup storage
 
 7. Verification:
    • Select menu 4 to validate complete installation
 
 
 ═══════════════════════════════════════════════════════════════
-📁 **STEP 14: Configure NFS Backup Server**
-═══════════════════════════════════════════════════════════════
+**STEP 14: Configure MinIO S3 Backup Storage**
 
-STEP 14 configures an NFS server on the KVM host for Stellar Cyber DP *configuration* backup only (not for general data backup).
+Installs MinIO and mc from independently verified staged artifacts.
+Stage the binaries and SHA256SUMS; for HTTPS supply a trusted IP-SAN certificate and key.
+The S3 API binds to a private host IP on TCP 9000; console is local-only.
+Creates a private bucket and dedicated DP account with bucket-scoped permissions.
+The credentials are stored in /etc/xdr-minio/connection.txt (root only).
+Register general_s3 in DP Snapshot Storage Configuration and verify backup/restore.
+Data directory: /stellarcyber-minio. Size and monitor the filesystem.
+Fresh installation only; partial installations require administrator review.
 
-What this step performs:
-────────────────────────────────────────────────────────────
-• NFS installation
-  → Installs nfs-kernel-server (apt) when the package is not already present; if NFS is already installed, the step skips package installation and only updates client access and exports.
-
-• Export directory creation
-  → On first-time install, creates the export directory (default: /stellarcyber, configurable via NFS_BACKUP_EXPORT_DIR) with mkdir and chmod 755.
-
-• stellar:stellar ownership
-  → On first-time install, sets directory owner and group to stellar:stellar (requires the stellar user and group to exist on the host).
-
-• Single IP / CIDR / multiple exact IP access control
-  → You choose whether one IPv4, multiple exact IPv4 addresses, or an IPv4 CIDR range may mount the export; this value is stored and applied in the export line.
-
-• Managed /etc/exports block
-  → Only the lines between # XDR_NFS_BACKUP_BEGIN and # XDR_NFS_BACKUP_END are written or replaced; other entries in /etc/exports are not modified.
-
-• exportfs apply and service restart
-  → Runs sudo exportfs -ra to apply export changes, then sudo systemctl restart nfs-server so the NFS service loads the new configuration.
-
-
-═══════════════════════════════════════════════════════════════
 🔧 **Scenario 2: Partial Installation or Reconfiguration**
 ═══════════════════════════════════════════════════════════════
 
@@ -15463,9 +15092,9 @@ Rename Existing VM (main menu 7):
   → Menu 2 → STEP 07 (LVM storage)
   → Note: Existing data may be affected
 
-• NFS backup server (DP configuration backup only):
+• MinIO S3 backup storage:
   → Menu 2 → STEP 14
-  → Adjust allowed client IPs or CIDR; export is marked in /etc/exports only
+  → Configure the private endpoint, bucket and S3 credentials
 
 
 ═══════════════════════════════════════════════════════════════
@@ -15484,7 +15113,7 @@ Validation Checks:
 ✓ SR-IOV configuration (PF/VF status, passthrough)
 ✓ Storage configuration (LVM volumes, mount points)
 ✓ Service status (libvirtd, ntpsec)
-✓ NFS backup export (STEP 14): package, nfs-server, /etc/exports markers, exportfs
+✓ MinIO S3 backup (STEP 14): service, readiness and private configuration
 
 Understanding Results:
 ────────────────────────────────────────────────────────────

@@ -571,40 +571,10 @@ installer_validation_report() {
           done
         fi
       fi
-      if installer_validation_installed nfs-kernel-server; then
-        installer_validation_service nfs-server NFS no
-        local export_dir="${NFS_BACKUP_EXPORT_DIR:-/stellarcyber}" export_line=''
-        if [[ ! -d "${export_dir}" || ! -r /etc/exports ]]; then
-          installer_validation_item FAIL NFS-EXPORT 'NFS backup export path or exports file is missing.'
-        else
-          export_line=$(awk -v dir="${export_dir}" '$1==dir && $1 !~ /^#/ {print; exit}' /etc/exports)
-          if [[ -z "${export_line}" ]]; then
-            installer_validation_item FAIL NFS-EXPORT 'NFS export directory is not configured in /etc/exports.'
-          else
-            if command -v xdr_nfs_verify_managed_block >/dev/null; then
-              local clients mode="${NFS_BACKUP_CLIENT_MODE:-single}"
-              if [[ "$mode" == cidr ]]; then clients="${NFS_BACKUP_ALLOWED_CLIENT_CIDR:-}"; else clients="${NFS_BACKUP_ALLOWED_CLIENT:-}"; fi
-              if clients=$(xdr_nfs_normalize_clients "$mode" "$clients") &&
-                 xdr_nfs_verify_managed_block "$export_dir" "$clients" &&
-                 xdr_nfs_post_apply_verify_ok "$export_dir" "$clients"; then
-                installer_validation_item OK NFS-EXPORT 'Managed and effective NFS client allowlists match saved configuration.'
-              else
-                installer_validation_item WARN NFS-EXPORT 'NFS effective or managed client list differs from saved configuration.' 'Review access scope before re-running STEP 14.'
-              fi
-            else
-              installer_validation_item OK NFS-EXPORT 'NFS export directory has an active /etc/exports declaration.'
-            fi
-          fi
-          local permissions=''
-          permissions=$(stat -c '%U:%G %a' "${export_dir}" 2>/dev/null) || permissions=''
-          if [[ "${permissions}" == 'stellar:stellar 755' ]]; then
-            installer_validation_item OK NFS-PERMISSIONS 'Backup export ownership and permissions match installation defaults.'
-          else
-            installer_validation_item WARN NFS-PERMISSIONS "Backup export permissions differ from expected stellar:stellar 755 (actual: ${permissions:-unknown})."
-          fi
-        fi
+      if command -v dp_minio_validation >/dev/null; then
+        dp_minio_validation
       else
-        installer_validation_item INFO NFS 'Optional NFS backup service is not installed.'
+        installer_validation_item INFO MINIO 'Optional MinIO validation is unavailable.'
       fi
       ;;
     aio-sensor)
