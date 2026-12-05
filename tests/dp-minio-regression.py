@@ -28,8 +28,8 @@ assert policy["Statement"]==[
     {"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject"],"Resource":["arn:aws:s3:::stellar-backup/*"]}]
 mock=r'''
 DRY_RUN=1
-ip() { echo '2: virbr0 inet 192.168.122.1/24'; }
-whiptail_inputbox() { printf '%s\n' "$3"; }
+ip() { echo '2: mgt inet 10.20.7.98/24'; }
+whiptail_inputbox() { [[ "$1" != *Artifacts* ]] || exit 96; printf '%s\n' "$3"; }
 whiptail() { echo "UNEXPECTED TRANSPORT MENU" >&2; exit 98; }
 whiptail_msgbox() { :; }
 whiptail_yesno() { return 0; }
@@ -56,13 +56,13 @@ whiptail_msgbox() {
     fi
 }
 dp_minio_install() {
-    [[ "$#" == 4 && "$1" == 192.168.122.1 && "$2" == stellar-backup && "$3" == us-east-1 && "$4" == /root/xdr-installer/minio-artifacts ]]
+    [[ "$#" == 3 && "$1" == 10.20.7.98 && "$2" == stellar-backup && "$3" == us-east-1 ]]
 }
 step_14_configure_minio_backup
 ''')
 assert not re.search(r"nfs",s,re.I)
 assert '"14_configure_minio_backup"' in s
-assert 'dp_minio_install "$ip" "$bucket" "$region" "$stage"' in s
+assert 'dp_minio_install "$ip" "$bucket" "$region"' in s
 assert "127.0.0.1:9001" in s and "MINIO_BROWSER=off" in s
 # Data root and default bucket share the same memorable name.
 assert "/stellarcyber-minio" not in s
@@ -74,12 +74,40 @@ assert "/stellar-backup" in fn("dp_minio_validation")
 assert "Data: /stellar-backup" in fn("step_14_configure_minio_backup")
 assert " stellar-backup)" in fn("step_14_configure_minio_backup")
 step14=s[s.index("# --- STEP 14: MinIO S3 backup storage ---"):s.index("\nmenu_config() {",s.index("# --- STEP 14: MinIO S3 backup storage ---"))]
-assert "https" not in step14
+assert 'scheme=http' in step14
+assert "STEP 14 - Artifacts" not in step14
+assert "virbr0" not in fn("step_14_configure_minio_backup")
 assert "public.crt" not in step14 and "private.key" not in step14
 assert "STEP 14 - Transport" not in step14
 assert "scheme=http" in fn("step_14_configure_minio_backup")
 assert "cat /etc/xdr-minio/connection.txt" in fn("step_14_configure_minio_backup")
 
 
-assert s.index('dp_minio_artifacts_valid "$stage"') < s.index('install -d -m 0700 "$cfg"')
+assert s.index('dp_minio_download "$stage"') < s.index('install -d -m 0700 "$cfg"')
+assert "sha256sum -c SHA256SUMS" in fn("dp_minio_download")
+assert "https://github.com/minio/minio/releases/download/" in fn("dp_minio_download")
+assert "https://github.com/minio/mc/releases/download/" in fn("dp_minio_download")
+assert 'dp_minio_artifacts_valid "$stage"' in fn("dp_minio_download")
+# DRY_RUN and failed downloads never reach artifact validation or install.
+bash(fn("dp_minio_download")+r'''
+DRY_RUN=1
+curl() { exit 98; }
+log() { :; }
+if dp_minio_download /nonexistent; then exit 1; fi
+DRY_RUN=0
+uname() { echo x86_64; }
+curl() { return 22; }
+dp_minio_artifacts_valid() { exit 98; }
+if dp_minio_download /nonexistent; then exit 1; fi
+''')
+# Corrupted payloads must fail the real pinned checksum check.
+bash(fn("dp_minio_download")+r'''
+DRY_RUN=0
+log() { :; }
+uname() { echo x86_64; }
+curl() { printf wrong > "${@: -1}"; }
+dp_minio_artifacts_valid() { exit 98; }
+d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT
+if dp_minio_download "$d"; then exit 1; fi
+''')
 print("PASS MinIO private endpoint, scoped policy, DRY_RUN, cancellation, artifact preflight, menu replacement")

@@ -14370,6 +14370,23 @@ except (OSError,ValueError) as e:
 PY_MINIO_ARTIFACT
 }
 
+# Download only immutable, independently verified upstream release assets.
+dp_minio_download() {
+  local stage="$1"
+  [[ "${DRY_RUN:-1}" == 0 ]] || return 1
+  [[ "$(uname -m)" == x86_64 ]] || { log '[ERROR] MinIO automatic download requires an x86-64 host.'; return 1; }
+  local -a curl_args=(--proto '=https' --proto-redir '=https' --fail --location --silent --show-error --retry 2 --connect-timeout 15 --max-time 180)
+  log '[INFO] Downloading MinIO and mc.'
+  curl "${curl_args[@]}" 'https://github.com/minio/minio/releases/download/RELEASE.2025-09-07T16-13-09Z/minio.linux-amd64.RELEASE.2025-09-07T16-13-09Z' -o "$stage/minio" || { log '[ERROR] MinIO download failed.'; return 1; }
+  curl "${curl_args[@]}" 'https://github.com/minio/mc/releases/download/RELEASE.2025-08-13T08-35-41Z/mc.linux-amd64.RELEASE.2025-08-13T08-35-41Z' -o "$stage/mc" || { log '[ERROR] mc download failed.'; return 1; }
+  printf '%s  minio\n%s  mc\n' \
+    7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f \
+    01f866e9c5f9b87c2b09116fa5d7c06695b106242d829a8bb32990c00312e891 > "$stage/SHA256SUMS" || return 1
+  (cd "$stage" && sha256sum -c SHA256SUMS) || { log '[ERROR] MinIO artifact checksum verification failed.'; return 1; }
+  dp_minio_artifacts_valid "$stage" || return 1
+  log '[SUCCESS] MinIO and mc download checksums verified.'
+}
+
 dp_minio_private_file() {
   [[ -f "$1" && ! -L "$1" && "$(stat -c '%u:%a:%h' -- "$1")" == 0:600:1 ]]
 }
@@ -14408,17 +14425,16 @@ dp_minio_validation() {
 
 
 dp_minio_install() (
-  [[ $# -eq 4 ]] || return 1
+  [[ $# -eq 3 ]] || return 1
   umask 077
-  local ip="$1" scheme=http bucket="$2" region="$3" stage="$4"
+  local ip="$1" scheme=http bucket="$2" region="$3" stage=""
   local cfg=/etc/xdr-minio bin=/opt/xdr-minio/bin data=/stellar-backup unit=/etc/systemd/system/xdr-minio.service
   local endpoint="$scheme://$ip:9000" settings="$ip|$scheme|$bucket|$region"
-  local admin admin_secret access secret name free listeners tmp
+  local admin admin_secret access secret name free listeners tmp=""
   [[ "${DRY_RUN:-1}" == 0 && "$EUID" == 0 ]] || return 1
   dp_minio_settings_valid "$ip" "$scheme" "$bucket" "$region" || return 1
-  dp_minio_artifacts_valid "$stage" || return 1
   ip -o -4 addr show | awk -v wanted="$ip" '{split($4,a,"/");if(a[1]==wanted)found=1}END{exit !found}' || return 1
-  for name in curl openssl python3 systemctl install ss getent useradd; do command -v "$name" >/dev/null || return 1; done
+  for name in curl openssl python3 systemctl install ss getent useradd sha256sum uname; do command -v "$name" >/dev/null || return 1; done
   # Fresh server only; refuse to adopt existing accounts, service or data.
   for name in "$cfg" /opt/xdr-minio "$unit"; do
     [[ ! -e "$name" && ! -L "$name" ]] || { log '[ERROR] Existing MinIO installation; fresh installation refused.'; return 1; }
@@ -14438,6 +14454,10 @@ dp_minio_install() (
   fi
   free=$(df -Pk "$([[ -d "$data" ]] && printf '%s' "$data" || printf /)" | awk 'NR==2 {print $4}') || return 1
   [[ "$free" =~ ^[0-9]+$ ]] && ((free >= 10485760)) || { log '[ERROR] At least 10 GiB free storage required.'; return 1; }
+  # Prepare binaries before creating the service, account, storage or configuration.
+  stage=$(mktemp -d /root/.xdr-minio-download.XXXXXX) || return 1
+  trap '[[ -z "$tmp" ]] || rm -rf -- "$tmp"; [[ -z "$stage" ]] || rm -rf -- "$stage"' EXIT
+  dp_minio_download "$stage" || return 1
   admin="xdradmin$(openssl rand -hex 8)" || return 1
   admin_secret=$(openssl rand -hex 24) || return 1
   access="xdrdp$(openssl rand -hex 8)" || return 1
@@ -14458,7 +14478,6 @@ dp_minio_install() (
   # Keep an explicit empty, root-controlled certificate directory to force HTTP.
   install -d -o root -g xdr-minio -m 0750 /opt/xdr-minio/certs || return 1
   tmp=$(mktemp -d "$cfg/.setup.XXXXXX") || return 1
-  trap 'rm -rf -- "$tmp"' EXIT
   cat > "$tmp/unit" <<'MINIO_UNIT'
 [Unit]
 Description=XDR Installer MinIO S3 backup storage
@@ -14514,12 +14533,11 @@ MINIO_UNIT
 )
 
 step_14_configure_minio_backup() {
-  local ip scheme=http bucket region stage default_ip
-  default_ip=$(ip -o -4 addr show dev virbr0 2>/dev/null | awk 'NR==1 {split($4,a,"/");print a[1]}') || default_ip=''
-  ip=$(whiptail_inputbox 'STEP 14 - S3 bind address' 'Enter private KVM host IPv4 reachable by all required DP nodes.' "${default_ip:-192.168.122.1}") || return 2
+  local ip scheme=http bucket region default_ip
+  default_ip=$(ip -o -4 addr show dev "${MGT_NIC_NAME:-mgt}" 2>/dev/null | awk 'NR==1 {split($4,a,"/");print a[1]}') || default_ip=''
+  ip=$(whiptail_inputbox 'STEP 14 - S3 bind address' 'Enter the private KVM host Management IPv4 reachable by DP nodes.' "$default_ip") || return 2
   bucket=$(whiptail_inputbox 'STEP 14 - Bucket' 'Enter a dedicated lowercase bucket name.' stellar-backup) || return 2
   region=$(whiptail_inputbox 'STEP 14 - Region' 'Enter S3 region.' us-east-1) || return 2
-  stage=$(whiptail_inputbox 'STEP 14 - Artifacts' 'Stage trusted minio, mc and SHA256SUMS. HTTP only; no TLS certificate required.' /root/xdr-installer/minio-artifacts 16 90) || return 2
   if ! dp_minio_settings_valid "$ip" "$scheme" "$bucket" "$region"; then
     whiptail_msgbox 'STEP 14 - Invalid settings' 'Use private IPv4, lowercase bucket (3-63 characters), and valid region.'
     return 1
@@ -14527,12 +14545,12 @@ step_14_configure_minio_backup() {
   if ! whiptail_yesno 'STEP 14 - Confirm fresh MinIO install' "Endpoint: $scheme://$ip:9000\nBucket: $bucket\nRegion: $region\nData: /stellar-backup\nUse a dedicated empty mounted filesystem if possible. Verify capacity and ACLs. Fresh installation only.\nContinue?"; then return 2; fi
   if ! whiptail_yesno 'STEP 14 - HTTP WARNING' 'Backup data is unencrypted in transit. Proceed on isolated trusted network only?'; then return 2; fi
   if [[ "${DRY_RUN:-1}" == 1 ]]; then
-    whiptail_msgbox 'STEP 14 - DRY RUN' 'Would install verified MinIO binaries, create private bucket/account and test S3 operations. No changes applied.'
+    whiptail_msgbox 'STEP 14 - DRY RUN' 'Would download and verify MinIO and mc, install the service, create private bucket/account and test S3 operations. No changes applied.'
     return 0
   fi
-  if ! dp_minio_install "$ip" "$bucket" "$region" "$stage"; then
+  if ! dp_minio_install "$ip" "$bucket" "$region"; then
     log '[ERROR] STEP 14 incomplete. DP backup registration not performed.'
-    whiptail_msgbox 'STEP 14 - MinIO setup failed' 'Review installer log and journalctl -u xdr-minio. Partial installation requires administrator review; existing data will not be overwritten.'
+    whiptail_msgbox 'STEP 14 - MinIO setup failed' 'Check Internet access to GitHub, installer log and journalctl -u xdr-minio. Partial installation requires administrator review; existing data will not be overwritten.'
     return 1
   fi
   whiptail_msgbox 'STEP 14 - MinIO ready' "S3 LIST/PUT/GET/DELETE passed.\nDP: System > Data Management > Snapshot Storage Configuration > Add External Storage.\nMode: Backup/Restore; Type: general_s3.\nEndpoint: $scheme://$ip:9000\nBucket: $bucket\nRegion: $region\nView all DP connection details (including Access/Secret Tokens) as root:\n  cat /etc/xdr-minio/connection.txt\nKeep the credentials private. Register and verify actual DP backup/restore separately.\nFor laptop export after backup completes, see the mc mirror instructions in README." 23 90
@@ -15014,8 +15032,8 @@ Step-by-Step Process:
 ═══════════════════════════════════════════════════════════════
 **STEP 14: Configure MinIO S3 Backup Storage**
 
-Installs MinIO and mc from independently verified staged artifacts.
-Stage the binaries and SHA256SUMS.
+Automatically downloads MinIO and mc from official GitHub release assets and verifies pinned SHA-256 digests.
+Internet access to GitHub is required.
 The HTTP-only S3 API binds to a private host IP on TCP 9000; console is local-only.
 Use only an isolated trusted network; no TLS certificates are needed.
 Creates a private bucket and dedicated DP account with bucket-scoped permissions.

@@ -89,7 +89,7 @@ and execute the required steps.
 
 ## Optional DP STEP 14: MinIO S3 backup storage
 
-For new KVM hosts, STEP 14 installs and configures a dedicated MinIO instance. Obtain trusted, compatible MinIO and mc binaries for the host architecture and independently verified SHA-256 digests. Stage them as minio, mc and SHA256SUMS in /root/xdr-installer/minio-artifacts (root-owned; not writable by other users). SHA256SUMS must contain exactly one digest line for each binary. The installer uses HTTP only; no TLS certificates are required.
+For new x86-64 KVM hosts, STEP 14 automatically downloads MinIO and mc from official GitHub release assets, verifies pinned SHA-256 checksums, installs and configures MinIO. Internet access to GitHub is required. The installer uses HTTP only; no TLS certificates are required.
 
 Select STEP 14, choose the private IPv4 address reachable by the DP nodes, bucket (default stellar-backup) and region (default us-east-1). Use http://<host-ip>:9000 as the S3 endpoint; the console is disabled and bound to loopback. Prepare sufficient storage at /stellar-backup (prefer a dedicated empty mount; at least 10 GiB free). Keep network access restricted. HTTP is only for isolated trusted networks.
 

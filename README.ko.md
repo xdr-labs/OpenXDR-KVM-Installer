@@ -113,7 +113,7 @@ Installer별 정확한 OS/resource 요구사항은 영문 상세 reference를 �
 
 ## DP STEP 14: MinIO S3 백업 스토리지 (신규 설치)
 
-신규 KVM 호스트에서 STEP 14를 실행합니다. 호스트 아키텍처에 맞는 신뢰할 수 있는 MinIO 및 mc 바이너리와 별도로 확인한 SHA-256 값을 준비한 후 /root/xdr-installer/minio-artifacts에 minio, mc, SHA256SUMS 파일로 저장합니다. SHA256SUMS에는 각 바이너리의 해시를 한 줄씩 기재합니다. 디렉터리는 root 소유이며 다른 사용자의 쓰기 권한이 없어야 합니다. HTTP 전용으로 설치하며 TLS 인증서는 필요하지 않습니다.
+신규 x86-64 KVM 호스트에서 STEP 14를 실행하면 공식 GitHub 릴리스의 MinIO와 mc를 자동 다운로드하고 SHA-256을 검증한 뒤 설치 및 설정합니다. GitHub에 연결할 수 있어야 합니다. HTTP 전용이며 TLS 인증서는 필요하지 않습니다.
 
 DP 노드에서 접근 가능한 사설 IPv4, Bucket(기본 stellar-backup), Region(기본 us-east-1)을 선택합니다. S3 API 주소는 http://<host-ip>:9000이며 콘솔은 비활성화하고 loopback에 바인딩합니다. /stellar-backup에 충분한 백업 용량을 확보합니다(별도 빈 마운트 권장, 최소 여유 10 GiB). HTTP는 격리된 신뢰 네트워크에서만 사용합니다.
 
