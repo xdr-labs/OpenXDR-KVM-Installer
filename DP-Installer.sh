@@ -3265,7 +3265,7 @@ resolve_ifname_by_identity() {
   if [[ -n "$mac" ]]; then
     mac="$(normalize_mac "$mac")"
   fi
-  
+
   # 1) Try PCI first (most reliable)
   if [[ -n "$pci" ]]; then
     local found_by_pci
@@ -3296,7 +3296,7 @@ resolve_ifname_by_identity() {
 get_effective_nic() {
   local nic_type="$1"
   local effective_var="" pci_var="" mac_var="" fallback_var=""
-  
+
   case "$nic_type" in
     MGT)
       effective_var="MGT_NIC_EFFECTIVE"
@@ -3321,7 +3321,7 @@ get_effective_nic() {
       return 1
       ;;
   esac
-  
+
   # 1) Use EFFECTIVE if available and interface exists
   local effective_name="${!effective_var:-}"
   if [[ -n "$effective_name" ]] && ip link show "$effective_name" >/dev/null 2>&1; then
@@ -3340,7 +3340,7 @@ get_effective_nic() {
       return 0
     fi
   fi
-  
+
   # 3) Fallback to original variable
   local fallback_name="${!fallback_var:-}"
   if [[ -n "$fallback_name" ]] && ip link show "$fallback_name" >/dev/null 2>&1; then
@@ -9806,7 +9806,7 @@ step_12_sriov_cpu_affinity_v621() {
   # Auto-detect VM names: if DL_HOSTNAME/DA_HOSTNAME not set, look in virsh list
   local DL_VM="${DL_HOSTNAME:-}"
   local DA_VM="${DA_HOSTNAME:-}"
-  
+
   # Auto-detect DL_VM
   if [[ -z "${DL_VM}" ]]; then
     log "[STEP 12] DL_HOSTNAME not set, auto-detecting DL VM from virsh list"
@@ -9818,7 +9818,7 @@ step_12_sriov_cpu_affinity_v621() {
       log "[STEP 12] No DL VM found, using default: ${DL_VM}"
     fi
   fi
-  
+
   # Auto-detect DA_VM
   if [[ -z "${DA_VM}" ]]; then
     log "[STEP 12] DA_HOSTNAME not set, auto-detecting DA VM from virsh list"
@@ -12651,7 +12651,7 @@ step_12_sriov_cpu_affinity() {
       echo
       return ${v621_rc}
     fi
-    
+
     # Safety check: if version comparison failed but we're here, log warning
     # This should not happen if DP_VERSION is properly set, but provides safety net
     if ! version_ge "${ver}" "6.2.0" 2>/dev/null; then
@@ -13341,7 +13341,7 @@ EOF
                 return 0
             fi
         fi
-        
+
         # Fallback: compare major:minor numbers
         local majmin1 majmin2
         majmin1=$(get_device_majmin "${path1}")
