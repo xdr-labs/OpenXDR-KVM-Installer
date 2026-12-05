@@ -44,15 +44,20 @@ dp = contents["DP-Installer.sh"]
 aio = contents["AIO-Sensor-Installer.sh"]
 sensor = contents["Sensor-Installer.sh"]
 
-bash(fn(dp, "installer_partition_one") + """
-[[ $(installer_partition_one sda) == /dev/sda1 ]]
-[[ $(installer_partition_one nvme0n1) == /dev/nvme0n1p1 ]]
-[[ $(installer_partition_one mmcblk0) == /dev/mmcblk0p1 ]]
-! installer_partition_one 'bad;name'
+bash(fn(dp, "dp_partition_path") + """
+[[ $(dp_partition_path /dev/sda) == /dev/sda1 ]]
+[[ $(dp_partition_path /dev/nvme0n1) == /dev/nvme0n1p1 ]]
+[[ $(dp_partition_path /dev/mmcblk0) == /dev/mmcblk0p1 ]]
+! dp_partition_path '/dev/bad;name'
 """)
-assert "installer_verify_data_disk" in dp
-assert "Refusing to wipe OS or swap disk" in dp
-assert "Root filesystem is not on a detectable LVM VG" in dp
+storage=fn(dp,"dp_storage_preflight")
+assert "protected.intersection(selected)" in storage
+assert "selected disk belongs to OS ancestry/VG" in storage
+assert "vg_dl spans an unselected PV" in storage
+assert "mounted data device" in storage
+assert "unrelated VG" in storage
+assert "unrelated VM exists" in storage
+assert fn(dp,"step_07_lvm_storage").count("dp_storage_preflight ") == 2
 print("PASS DP storage: NVMe naming, disk identity and LVM fail-closed")
 
 assert "disk_first_partition_path()" in aio
@@ -119,10 +124,11 @@ if run_cmd 'false'; then exit 77; fi
 for name in ('step_10_dl_master_deploy_v621', 'step_11_da_master_deploy_v621',
              'step_10_dl_master_deploy', 'step_11_da_master_deploy'):
     source = fn(dp,name)
-    assert 'installer_vm_budget_check' in source
-    assert source.index('installer_vm_budget_check') < source.index('local -a cluster_vms')
-    assert source.index('if [[ ${confirm_rc} -ne 0 ]]') < source.index('local -a cluster_vms')
-    assert source.index('local -a cluster_vms') < source.index('eval "${CMD}"')
+    assert source.index("dp_deploy_preflight ") < source.index("local -a cluster_vms")
+    assert source.index("confirm_destroy_vm_batch ") < source.index("cleanup_dl_da_vm_and_images ")
+    assert source.count("dp_deploy_preflight ") == 2
+    assert source.index("cleanup_dl_da_vm_and_images ") < source.index('"${deploy_args[@]}"')
+    assert 'eval "${CMD}"' not in source
 for source,functions in ((aio,('step_09_aio_deploy','step_11_sensor_deploy')),
                          (sensor,('step_08_sensor_deploy',))):
     for name in functions:
@@ -130,7 +136,7 @@ for source,functions in ((aio,('step_09_aio_deploy','step_11_sensor_deploy')),
         assert body.index('installer_vm_budget_check') < body.index('if ! confirm_destroy_vm')
 
 # The 3 STEP 07 implementations fail closed instead of silently guessing storage.
-assert dp.count('installer_verify_wipe_scope "${DATA_SSD_LIST}"') == 1
+assert fn(dp,"step_07_lvm_storage").count("dp_storage_preflight ") == 2
 assert aio.count('installer_verify_wipe_scope "${DATA_SSD_LIST}"') == 1
 assert sensor.count('installer_verify_pv_scope()') == 1
 assert aio.count('[DRY-RUN] VG expansion simulated') == 1

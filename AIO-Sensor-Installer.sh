@@ -540,10 +540,15 @@ installer_validation_vm_disk_size() {
     installer_validation_item WARN "VM-${role}-SIZE" 'qemu-img is missing; VM disk virtual capacity cannot be verified.'
     return 0
   fi
-  info=$(qemu-img info --output=json "${source}" 2>/dev/null) || {
+  if [[ "${INSTALLER_PROFILE:-}" == dp ]] && [[ "$(LC_ALL=C virsh domstate "$vm" 2>/dev/null)" == running ]]; then
+    bytes=$(LC_ALL=C virsh domblkinfo "$vm" vda 2>/dev/null | awk '$1=="Capacity:" {print $2;exit}') || bytes=""
+    info="{\"virtual-size\":$bytes}"
+  else
+    info=$(qemu-img info --output=json "$source" 2>/dev/null) || {
     installer_validation_item FAIL "VM-${role}-SIZE" 'Cannot read VM disk virtual capacity from qemu-img.'
     return 0
-  }
+    }
+  fi
   bytes=$(printf '%s' "${info}" | tr -d '\n' | sed -n 's/.*"virtual-size"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
   if [[ ! "${bytes}" =~ ^[1-9][0-9]*$ ]]; then
     installer_validation_item FAIL "VM-${role}-SIZE" 'VM disk has missing or invalid virtual capacity.'
@@ -855,7 +860,15 @@ installer_validation_report() {
       fi
       dl_cpu="${DL_VCPUS:-42}"; dl_mem="${DL_MEMORY_GB:-136}"
       da_cpu="${DA_VCPUS:-46}"; da_mem="${DA_MEMORY_GB:-80}"
-      installer_validation_host_resources dp "${dl_cpu}" "${dl_mem}" "${da_cpu}" "${da_mem}"
+      if command -v dp_validate_resource_pair >/dev/null; then
+        if dp_validate_resource_pair "$dl_cpu" "$da_cpu" "$dl_mem" "$da_mem" >/dev/null 2>&1; then
+          installer_validation_item OK RESOURCE 'DP NUMA CPU and memory reserve policy verified.'
+        else
+          installer_validation_item FAIL RESOURCE 'DP resource plan exceeds NUMA or memory reserve constraints.'
+        fi
+      else
+        installer_validation_host_resources dp "$dl_cpu" "$dl_mem" "$da_cpu" "$da_mem"
+      fi
       local dl_name="${DL_HOSTNAME:-${DL_VM_NAME:-dl-master}}"
       local da_name="${DA_HOSTNAME:-${DA_VM_NAME:-da-master}}"
       installer_validation_vm "${dl_name}" "${dl_cpu}" "${dl_mem}" DL
@@ -866,6 +879,13 @@ installer_validation_report() {
       if [[ "${CLUSTER_NIC_TYPE:-BRIDGE}" == SRIOV ]]; then dp_span_mode=sriov; fi
       installer_validation_vm_xml "${dl_name}" DL "${dp_span_mode}" "${CLTR0_NIC_PCI:-}"
       installer_validation_vm_xml "${da_name}" DA "${dp_span_mode}" "${CLTR0_NIC_PCI:-}"
+      if command -v dp_verify_step12 >/dev/null; then
+        if (DRY_RUN=0; dp_verify_step12 "$dl_name" "$da_name" "${CLUSTER_NIC_TYPE:-BRIDGE}" "${CLUSTER_BRIDGE_NAME:-br-cluster}" /sys read-only) >/dev/null 2>&1; then
+          installer_validation_item OK DP-STEP12 'Exact live/persistent CPU, RAM, NUMA, NIC and data LV checks passed.'
+        else
+          installer_validation_item FAIL DP-STEP12 'Exact live/persistent DP topology does not match the configured policy.'
+        fi
+      fi
       version="${DP_VERSION:-}"
       if [[ ! "${version}" =~ ^[0-9]+([.][0-9]+){1,3}$ ]]; then
         installer_validation_item FAIL VERSION 'DP_VERSION is invalid or unset.'
@@ -877,7 +897,18 @@ installer_validation_report() {
           image="aella-dataprocessor-ubuntu2404-${version}.qcow2"
         fi
         installer_validation_artifact DP "/stellar/dl/images/${script}" "/stellar/dl/images/${image}"
-        installer_validation_artifact DA "/stellar/da/images/${script}" "/stellar/da/images/${image}"
+        installer_validation_artifact DA "/stellar/da/images/$script" "/stellar/da/images/$image"
+        if command -v dp_validate_cdrom_sources >/dev/null; then
+          local cdrom_result role vm
+          for role in dl da; do
+            if [[ "$role" == dl ]]; then vm=$dl_name; else vm=$da_name; fi
+            if cdrom_result=$(dp_validate_cdrom_sources "$vm" "$role" "$version" 2>&1); then
+              installer_validation_item OK "DP-${role^^}-CDROM" "$cdrom_result"
+            else
+              installer_validation_item WARN "DP-${role^^}-CDROM" "${cdrom_result:-Unable to verify Cloud-init media}" 'Review the required seed media; do not eject blindly.'
+            fi
+          done
+        fi
       fi
       if installer_validation_installed nfs-kernel-server; then
         installer_validation_service nfs-server NFS no
@@ -889,7 +920,19 @@ installer_validation_report() {
           if [[ -z "${export_line}" ]]; then
             installer_validation_item FAIL NFS-EXPORT 'NFS export directory is not configured in /etc/exports.'
           else
-            installer_validation_item OK NFS-EXPORT 'NFS export directory has an active /etc/exports declaration.'
+            if command -v xdr_nfs_verify_managed_block >/dev/null; then
+              local clients mode="${NFS_BACKUP_CLIENT_MODE:-single}"
+              if [[ "$mode" == cidr ]]; then clients="${NFS_BACKUP_ALLOWED_CLIENT_CIDR:-}"; else clients="${NFS_BACKUP_ALLOWED_CLIENT:-}"; fi
+              if clients=$(xdr_nfs_normalize_clients "$mode" "$clients") &&
+                 xdr_nfs_verify_managed_block "$export_dir" "$clients" &&
+                 xdr_nfs_post_apply_verify_ok "$export_dir" "$clients"; then
+                installer_validation_item OK NFS-EXPORT 'Managed and effective NFS client allowlists match saved configuration.'
+              else
+                installer_validation_item WARN NFS-EXPORT 'NFS effective or managed client list differs from saved configuration.' 'Review access scope before re-running STEP 14.'
+              fi
+            else
+              installer_validation_item OK NFS-EXPORT 'NFS export directory has an active /etc/exports declaration.'
+            fi
           fi
           local permissions=''
           permissions=$(stat -c '%U:%G %a' "${export_dir}" 2>/dev/null) || permissions=''
@@ -958,7 +1001,8 @@ installer_validation_report() {
       ;;
   esac
 
-  if [[ -x /usr/local/bin/aella_cli && -x /opt/dp_cli_venv/bin/python ]]; then
+  if [[ -x /opt/dp_cli_venv/bin/python ]] &&
+     { [[ -x /usr/local/bin/aella_cli ]] || [[ "$profile" == dp && -x /usr/bin/aella_cli ]]; }; then
     installer_validation_item OK CLI 'DP Appliance CLI entry point and virtual environment are present.'
   else
     installer_validation_item FAIL CLI 'DP Appliance CLI installation is incomplete.' 'Review the CLI installation step.'
