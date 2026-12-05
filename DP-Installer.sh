@@ -59,290 +59,977 @@ STEP_IDS=(
 
 # STEP display names (shown in UI)
 STEP_NAMES=(
-  "Detect and select hardware / NIC / disks"
-  "Install HWE kernel"
-  "Rename NICs / switch to ifupdown and configure networking"
-  "Install and configure KVM / Libvirt"
-  "Tune kernel parameters / KSM / swap"
-  "Configure SR-IOV drivers (iavf/i40evf) + NTPsec"
-  "LVM storage (DL/DA root + data)"
-  "libvirt hooks and OOM recovery scripts"
-  "Download DP image and deployment scripts"
-  "Deploy DL-master VM"
-  "Deploy DA-master VM"
-  "SR-IOV / CPU Affinity / PCI Passthrough"
-  "Install DP Appliance CLI package"
-  "Configure NFS backup server (DP configuration backup only)"
+  "Select hardware and network interfaces"
+  "Install the host kernel"
+  "Configure host networking"
+  "Install KVM and libvirt"
+  "Configure kernel tuning"
+  "Install SR-IOV drivers and configure time synchronization"
+  "Configure DL and DA storage"
+  "Install libvirt hooks"
+  "Prepare DP deployment images"
+  "Deploy the DL VM"
+  "Deploy the DA VM"
+  "Configure cluster networking and CPU affinity"
+  "Install the Appliance CLI"
+  "Configure NFS backup"
 )
 
 NUM_STEPS=${#STEP_IDS[@]}
 
+INSTALLER_PROFILE="dp"
+
+# BEGIN GENERATED INSTALLER COMMON
+#!/usr/bin/env bash
+# Canonical shared helpers, embedded in all three standalone installers.
+# This library defines functions only; importing it never runs installer steps.
+
+installer_terminal_size() {
+  local rows cols
+  rows=$(tput lines 2>/dev/null) || rows=25
+  cols=$(tput cols 2>/dev/null) || cols=100
+  [[ "${rows}" =~ ^[1-9][0-9]*$ ]] || rows=25
+  [[ "${cols}" =~ ^[1-9][0-9]*$ ]] || cols=100
+  printf '%s %s\n' "${rows}" "${cols}"
+}
+
+calc_dialog_size() {
+  local min_height="${1:-10}" min_width="${2:-70}" rows cols height width
+  read -r rows cols < <(installer_terminal_size)
+  height=$((rows - 2)); width=$((cols - 4))
+  (( height > 35 )) && height=35
+  (( width > 100 )) && width=100
+  (( height < min_height && rows > min_height + 2 )) && height="${min_height}"
+  (( width < min_width && cols > min_width + 4 )) && width="${min_width}"
+  (( height < 4 )) && height=4
+  (( width < 10 )) && width=10
+  printf '%s %s\n' "${height}" "${width}"
+}
+
+calc_menu_size() {
+  local count="$1" min_width="${2:-80}" min_height="${3:-10}" rows cols height width list_height
+  read -r rows cols < <(installer_terminal_size)
+  height=$((rows - 2)); width=$((cols - 4))
+  (( height > 40 )) && height=40
+  (( width > 120 )) && width=120
+  (( height < 10 )) && height=10
+  (( width < 10 )) && width=10
+  list_height=$((count + 1))
+  (( list_height < min_height )) && list_height="${min_height}"
+  (( list_height > height - 8 )) && list_height=$((height - 8))
+  (( list_height < 1 )) && list_height=1
+  printf '%s %s %s\n' "${height}" "${width}" "${list_height}"
+}
+
+center_message() {
+  printf '%s\n' "$1"
+}
+
+center_menu_message() {
+  printf '%s\n' "$1"
+}
+
+whiptail_msgbox() {
+  local height width
+  read -r height width < <(calc_dialog_size "${3:-10}" "${4:-70}")
+  whiptail --title "$1" --msgbox "$2" "${height}" "${width}" || true
+}
+
+whiptail_yesno() {
+  local height width rc
+  read -r height width < <(calc_dialog_size "${3:-10}" "${4:-70}")
+  if whiptail --title "$1" --yesno "$2" "${height}" "${width}"; then
+    return 0
+  else
+    rc=$?
+    return "${rc}"
+  fi
+}
+
+whiptail_inputbox() {
+  local height width result
+  read -r height width < <(calc_dialog_size "${4:-10}" "${5:-70}")
+  if result=$(whiptail --title "$1" --inputbox "$2" "${height}" "${width}" "${3:-}" 3>&1 1>&2 2>&3); then
+    printf '%s\n' "${result}"
+    return 0
+  fi
+  return 1
+}
+
+whiptail_passwordbox() {
+  local height width result
+  read -r height width < <(calc_dialog_size "${4:-10}" "${5:-70}")
+  if result=$(whiptail --title "$1" --passwordbox "$2" "${height}" "${width}" "${3:-}" 3>&1 1>&2 2>&3); then
+    printf '%s\n' "${result}"
+    return 0
+  fi
+  return 1
+}
+
+show_textbox() {
+  local height width
+  read -r height width < <(calc_dialog_size 10 70)
+  whiptail --title "$1" --scrolltext --textbox "$2" "${height}" "${width}" || true
+}
+
+installer_redact_message() {
+  local message="$1" key secret
+  for key in ACPS_PASSWORD AIO_OTP DL_OTP DA_OTP _AIO_OTP _DL_OTP _DA_OTP; do
+    secret="${!key:-}"
+    [[ -z "${secret}" ]] || message="${message//"${secret}"/[REDACTED]}"
+  done
+  printf '%s\n' "${message}"
+}
+
+log() {
+  local message
+  message=$(installer_redact_message "$*")
+  printf '[%s] %s\n' "$(date '+%F %T')" "${message}" | tee -a "${LOG_FILE}"
+}
+
+run_cmd() {
+  local cmd="$*" rc=0
+  local -a statuses=()
+  if [[ "${DRY_RUN:-1}" -eq 1 ]]; then
+    log "[DRY-RUN] ${cmd}"
+    return 0
+  fi
+  log "[RUN] ${cmd}"
+  # Capture both statuses inside the condition: preserve caller shell options.
+  if eval "${cmd}" 2>&1 | tee -a "${LOG_FILE}"; then
+    return 0
+  else
+    statuses=("${PIPESTATUS[@]}")
+    rc="${statuses[0]}"
+    (( rc != 0 )) || rc="${statuses[1]}"
+    log "[ERROR] Command failed (rc=${rc}): ${cmd}"
+    return "${rc}"
+  fi
+}
+
+run_cmd_linkscan() {
+  # A stored STEP01_LINK_SCAN_REAL=1 never overrides simulation mode.
+  run_cmd "$@"
+}
+
+# Pure preflight: never remove a VG that spans an unselected PV or the root VG.
+installer_verify_pv_scope() {
+  local selected_devices="$1" pv_report="$2" root_vg="${3:-}" pv vg
+  local -A selected=() affected=()
+  for pv in ${selected_devices}; do selected["${pv}"]=1; done
+  while IFS='|' read -r pv vg; do
+    pv="${pv//[[:space:]]/}"; vg="${vg//[[:space:]]/}"
+    [[ -n "${pv}" && -n "${vg}" && "${vg}" != '-' ]] || continue
+    if [[ -n "${selected[${pv}]:-}" ]]; then affected["${vg}"]=1; fi
+  done <<< "${pv_report}"
+  if [[ -n "${root_vg}" && -n "${affected[${root_vg}]:-}" ]]; then
+    log "[ERROR] Refusing to modify root volume group: ${root_vg}"
+    return 1
+  fi
+  while IFS='|' read -r pv vg; do
+    pv="${pv//[[:space:]]/}"; vg="${vg//[[:space:]]/}"
+    [[ -n "${pv}" && -n "${vg}" && "${vg}" != '-' ]] || continue
+    if [[ -n "${affected[${vg}]:-}" && -z "${selected[${pv}]:-}" ]]; then
+      log "[ERROR] VG ${vg} includes an unselected PV ${pv}; disk wipe blocked."
+      return 1
+    fi
+  done <<< "${pv_report}"
+  return 0
+}
+
+# Read-only, whole-disk safety gate before any disk wipe or VM cleanup.
+installer_verify_wipe_scope() {
+  local disks="$1" disk dev fields typ bytes removable readonly mountpoints node
+  local selected_devices="" pv_report root_dev root_vg=""
+  [[ -n "${disks//[[:space:]]/}" ]] || { log '[ERROR] Empty disk selection'; return 1; }
+  command -v pvs >/dev/null 2>&1 || { log '[ERROR] LVM tools unavailable'; return 1; }
+  for disk in ${disks}; do
+    [[ "${disk}" =~ ^[a-zA-Z0-9_-]+$ ]] || { log '[ERROR] Invalid disk identifier'; return 1; }
+    dev="/dev/${disk}"
+    [[ -b "${dev}" ]] || { log "[ERROR] Missing block disk: ${dev}"; return 1; }
+    fields=$(lsblk -dn -b -o TYPE,SIZE,RM,RO "${dev}" 2>/dev/null) || return 1
+    read -r typ bytes removable readonly <<< "${fields}"
+    if [[ "${typ}" != disk || ! "${bytes}" =~ ^[1-9][0-9]*$ || "${removable}" != 0 || "${readonly}" != 0 ]]; then
+      log "[ERROR] Disk is removable, read-only, empty, or not a whole disk: ${dev}"
+      return 1
+    fi
+    mountpoints=$(lsblk -nr -o MOUNTPOINTS "${dev}" 2>/dev/null) || return 1
+    if [[ -n "${mountpoints//[[:space:]]/}" ]]; then
+      log "[ERROR] Disk has mounted filesystems or active swap: ${dev}"
+      return 1
+    fi
+    while IFS= read -r node; do
+      [[ -n "${node}" ]] || continue
+      selected_devices+="$(readlink -f -- "${node}") "
+    done < <(lsblk -nrpo NAME "${dev}")
+  done
+  pv_report=$(pvs --noheadings --separator '|' -o pv_name,vg_name 2>/dev/null) || { log '[ERROR] Unable to inspect VG memberships'; return 1; }
+  root_dev=$(findmnt -n -o SOURCE / 2>/dev/null) || return 1
+  root_vg=$(lvs --noheadings -o vg_name "${root_dev}" 2>/dev/null | awk 'NF {print $1; exit}') || true
+  installer_verify_pv_scope "${selected_devices}" "${pv_report}" "${root_vg}"
+}
+
+installer_host_budget() {
+  local cpus mem_gib keep_cpus keep_mem_gib
+  cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null) || return 1
+  mem_gib=$(awk '/^MemTotal:/ {print int($2 / 1048576); exit}' /proc/meminfo) || return 1
+  [[ "${cpus}" =~ ^[1-9][0-9]{0,5}$ && "${mem_gib}" =~ ^[1-9][0-9]{0,5}$ ]] || return 1
+  keep_cpus=4
+  (( cpus < 8 )) && keep_cpus=2
+  (( cpus < 4 )) && keep_cpus=1
+  keep_mem_gib=$(((mem_gib * 12 + 99) / 100))
+  (( keep_mem_gib < 4 )) && keep_mem_gib=4
+  printf '%s %s %s %s\n' "${cpus}" "${mem_gib}" "${keep_cpus}" "${keep_mem_gib}"
+}
+
+installer_vm_budget_check() {
+  local role="$1" vm_cpus="$2" vm_mem_gb="$3" peer_cpus="${4:-0}" peer_mem_gb="${5:-0}"
+  local value budget host_cpus host_mem_gb keep_cpus keep_mem_gb
+  for value in "${vm_cpus}" "${vm_mem_gb}" "${peer_cpus}" "${peer_mem_gb}"; do
+    [[ "${value}" =~ ^(0|[1-9][0-9]{0,5})$ ]] || { log "[ERROR] ${role}: invalid resource value '${value}'"; return 1; }
+  done
+  budget=$(installer_host_budget) || { log "[ERROR] ${role}: host resource discovery failed"; return 1; }
+  read -r host_cpus host_mem_gb keep_cpus keep_mem_gb <<< "${budget}"
+  if (( vm_cpus < 1 || vm_mem_gb < 1 || vm_cpus + peer_cpus > host_cpus - keep_cpus || vm_mem_gb + peer_mem_gb > host_mem_gb - keep_mem_gb )); then
+    log "[ERROR] ${role}: requested ${vm_cpus}+${peer_cpus} vCPUs and ${vm_mem_gb}+${peer_mem_gb} GiB; guest budget is $((host_cpus-keep_cpus)) vCPUs and $((host_mem_gb-keep_mem_gb)) GiB."
+    return 1
+  fi
+  log "[PREFLIGHT] ${role}: host CPU and memory capacity verified."
+  return 0
+}
+
+normalize_pci() {
+  local pci="${1,,}"
+  [[ -n "${pci}" ]] || { printf '\n'; return 0; }
+  if [[ "${pci}" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
+    printf '%s\n' "${pci}"
+  elif [[ "${pci}" =~ ^[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
+    printf '0000:%s\n' "${pci}"
+  else
+    return 1
+  fi
+}
+
+get_admin_state() {
+  local line flags
+  line=$(ip -o link show dev "$1" 2>/dev/null) || { printf 'UNKNOWN\n'; return 0; }
+  flags="${line#*<}"; flags="${flags%%>*}"
+  case ",${flags}," in
+    *,UP,*) printf 'UP\n' ;;
+    *) printf 'DOWN\n' ;;
+  esac
+}
+
+get_step_index_by_id() {
+  local i
+  for ((i=0; i<NUM_STEPS; i++)); do
+    if [[ "${STEP_IDS[$i]}" == "$1" ]]; then printf '%s\n' "$i"; return 0; fi
+  done
+  printf '%s\n' -1
+}
+# END GENERATED INSTALLER COMMON
+
+# BEGIN GENERATED INSTALLER VALIDATION
+#!/usr/bin/env bash
+# Shared read-only Full Configuration Validation. Embedded in each standalone installer.
+# This module never changes host configuration, VM state, disk metadata, or installer state.
+# Output is structured so OK/WARN/FAIL counts and action guidance are consistent.
+
+installer_validation_item() {
+  local severity="$1" code="$2" message="$3" action="${4:-}"
+  printf '[%s] %-20s %s\n' "${severity}" "${code}" "${message}"
+  [[ -z "${action}" ]] || printf '       Action: %s\n' "${action}"
+}
+
+installer_validation_os_field() {
+  local key="$1"
+  [[ -r /etc/os-release ]] || return 1
+  awk -F= -v k="${key}" '$1==k {v=$2; gsub(/^"|"$/, "", v); print v; exit}' /etc/os-release
+}
+
+installer_validation_installed() {
+  local package="$1" status
+  command -v dpkg-query >/dev/null 2>&1 || return 1
+  status=$(dpkg-query -W -f='${Status}' "${package}" 2>/dev/null) || return 1
+  [[ "${status}" == 'install ok installed' ]]
+}
+
+installer_validation_executable_script() {
+  local file="$1"
+  [[ -s "${file}" ]] || return 1
+  head -n 1 "${file}" 2>/dev/null | grep -Eq '^#![[:space:]]*/.*(bash|sh)([[:space:]]|$)' || return 1
+  if head -c 4096 "${file}" | LC_ALL=C grep -Eiq '<!doctype[[:space:]]+html|<html([[:space:]>])|404[[:space:]]+not[[:space:]]+found|access[[:space:]]+denied|unauthorized'; then
+    return 1
+  fi
+  bash -n "${file}" >/dev/null 2>&1
+}
+
+installer_validation_qcow2() {
+  local file="$1" info
+  [[ -s "${file}" ]] || return 1
+  command -v qemu-img >/dev/null 2>&1 || return 2
+  # The qemu-img JSON fields are matched as complete, fixed keys; no code is evaluated.
+  info=$(LC_ALL=C qemu-img info --output=json "${file}" 2>/dev/null) || return 1
+  printf '%s\n' "${info}" | grep -Eq '"format"[[:space:]]*:[[:space:]]*"qcow2"' || return 1
+  printf '%s\n' "${info}" | grep -Eq '"virtual-size"[[:space:]]*:[[:space:]]*[1-9][0-9]*([,}]|[[:space:]])' || return 1
+}
+
+installer_validation_fs_entry() {
+  local mount_dir="$1" actual_type="$2" expected_device="$3" table="${4:-/etc/fstab}"
+  local fstab_source fstab_type selected_device record
+  local -a entries=()
+  [[ -r "${table}" ]] || return 1
+  mapfile -t entries < <(awk -v dir="${mount_dir}" '
+    /^[[:space:]]*(#|$)/ {next}
+    $2==dir && NF>=3 {print $1 "|" $3}
+  ' "${table}")
+  # Duplicate fstab entries must not be reported as a successful reboot configuration.
+  (( ${#entries[@]} == 1 )) || return 1
+  record="${entries[0]}"
+  fstab_source="${record%%|*}"
+  fstab_type="${record#*|}"
+  [[ "${fstab_type}" == "${actual_type}" ]] || return 1
+  case "${fstab_source}" in
+    UUID=*) selected_device="/dev/disk/by-uuid/${fstab_source#UUID=}" ;;
+    PARTUUID=*) selected_device="/dev/disk/by-partuuid/${fstab_source#PARTUUID=}" ;;
+    LABEL=*) selected_device="/dev/disk/by-label/${fstab_source#LABEL=}" ;;
+    /dev/*) selected_device="${fstab_source}" ;;
+    *) return 1 ;;
+  esac
+  installer_validation_same_block "${expected_device}" "${selected_device}"
+}
+
+installer_validation_same_block() {
+  local expected="$1" actual="$2" a b
+  a=$(readlink -f -- "${expected}" 2>/dev/null) || return 1
+  b=$(readlink -f -- "${actual}" 2>/dev/null) || return 1
+  a=$(lsblk -dn -o MAJ:MIN "${a}" 2>/dev/null | awk 'NF {print $1; exit}') || return 1
+  b=$(lsblk -dn -o MAJ:MIN "${b}" 2>/dev/null | awk 'NF {print $1; exit}') || return 1
+  [[ -n "${a}" && "${a}" == "${b}" ]]
+}
+
+installer_validation_mount() {
+  local mount_dir="$1" volume="$2" label="$3" actual_src actual_fs expected_fs
+  if ! command -v lvs >/dev/null 2>&1 || ! lvs "${volume}" >/dev/null 2>&1; then
+    installer_validation_item FAIL "${label}-LV" "Required LV missing: ${volume}" 'Review the storage provisioning step.'
+    return 0
+  fi
+  installer_validation_item OK "${label}-LV" "Logical volume exists: ${volume}"
+
+  if ! command -v findmnt >/dev/null 2>&1 || ! findmnt --mountpoint "${mount_dir}" >/dev/null 2>&1; then
+    installer_validation_item FAIL "${label}-MOUNT" "Mount point is not mounted: ${mount_dir}" 'Review fstab and the storage provisioning step.'
+    return 0
+  fi
+  actual_src=$(findmnt -nr --mountpoint "${mount_dir}" -o SOURCE 2>/dev/null) || actual_src=""
+  actual_fs=$(findmnt -nr --mountpoint "${mount_dir}" -o FSTYPE 2>/dev/null) || actual_fs=""
+  if ! installer_validation_same_block "/dev/${volume}" "${actual_src}"; then
+    installer_validation_item FAIL "${label}-SOURCE" "Mount ${mount_dir} is not backed by expected LV ${volume}" 'Check the mounted block-device identity before proceeding.'
+  else
+    installer_validation_item OK "${label}-SOURCE" "Mount source matches its expected LV."
+  fi
+  case "${actual_fs}" in
+    ext4) installer_validation_item OK "${label}-FS" 'Mounted filesystem is ext4.' ;;
+    xfs) installer_validation_item WARN "${label}-FS" 'Mounted filesystem is xfs rather than installer default ext4.' 'Verify compatibility and preserve the actual filesystem type.' ;;
+    *) installer_validation_item FAIL "${label}-FS" "Missing/unsupported filesystem type: ${actual_fs:-unknown}" 'Check the actual filesystem; do not format existing data blindly.' ;;
+  esac
+  if installer_validation_fs_entry "${mount_dir}" "${actual_fs}" "/dev/${volume}"; then
+    installer_validation_item OK "${label}-FSTAB" 'fstab mount point, filesystem and backing device match.'
+  else
+    installer_validation_item FAIL "${label}-FSTAB" 'fstab is missing, duplicated, or disagrees with the actual filesystem or LV identity.' 'Fix the source/type mismatch before the next reboot.'
+  fi
+}
+
+installer_validation_service() {
+  local unit="$1" code="$2" mandatory="${3:-yes}"
+  if ! command -v systemctl >/dev/null 2>&1; then
+    installer_validation_item FAIL "${code}" 'systemctl is unavailable.'
+  elif systemctl is-active --quiet "${unit}" 2>/dev/null; then
+    installer_validation_item OK "${code}" "Service is active: ${unit}"
+  elif [[ "${mandatory}" == yes ]]; then
+    installer_validation_item FAIL "${code}" "Required service is inactive: ${unit}" 'Inspect service status and the relevant installer step.'
+  else
+    installer_validation_item WARN "${code}" "Optional service is inactive: ${unit}" 'Check whether the optional feature is required.'
+  fi
+}
+
+installer_validation_interface() {
+  local name="$1" role="$2" required="${3:-yes}"
+  if ! command -v ip >/dev/null 2>&1 || ! ip link show dev "${name}" >/dev/null 2>&1; then
+    if [[ "${required}" == yes ]]; then
+      installer_validation_item FAIL "NIC-${role}" "Required interface is missing: ${name}" 'Review NIC identity mapping and network configuration.'
+    else
+      installer_validation_item WARN "NIC-${role}" "Optional interface is missing: ${name}"
+    fi
+    return 0
+  fi
+  installer_validation_item OK "NIC-${role}" "Interface exists: ${name}"
+}
+
+installer_validation_vm() {
+  local vm="$1" expected_cpu="${2:-}" expected_gib="${3:-}" role="$4" info actual_cpu actual_mem state xml
+  if ! command -v virsh >/dev/null 2>&1 || ! info=$(virsh dominfo "${vm}" 2>/dev/null); then
+    installer_validation_item FAIL "VM-${role}" "Libvirt domain missing or inaccessible: ${vm}" 'Review the VM deployment step.'
+    return 0
+  fi
+  state=$(virsh domstate "${vm}" 2>/dev/null | head -n 1) || state=""
+  if [[ "${state}" == running ]]; then
+    installer_validation_item OK "VM-${role}" "Domain ${vm} is running."
+  else
+    installer_validation_item WARN "VM-${role}" "Domain ${vm} exists but is not running (${state:-unknown})." 'Inspect the VM console and service status.'
+  fi
+  actual_cpu=$(printf '%s\n' "${info}" | awk -F: '/^CPU\(s\):/ {gsub(/[[:space:]]/, "", $2); print $2; exit}')
+  actual_mem=$(printf '%s\n' "${info}" | awk -F: '/^Max memory:/ {gsub(/[[:space:]]/, "", $2); print $2; exit}')
+  if [[ "${expected_cpu}" =~ ^[1-9][0-9]*$ ]]; then
+    if [[ "${actual_cpu}" == "${expected_cpu}" ]]; then
+      installer_validation_item OK "VM-${role}-CPU" "Configured vCPUs: ${actual_cpu}"
+    else
+      installer_validation_item FAIL "VM-${role}-CPU" "Expected ${expected_cpu} vCPUs, libvirt reports ${actual_cpu:-unknown}." 'Review saved VM resources and deployment configuration.'
+    fi
+  else
+    installer_validation_item WARN "VM-${role}-CPU" 'No recorded positive vCPU target is available.'
+  fi
+  if [[ "${expected_gib}" =~ ^[1-9][0-9]*$ && "${actual_mem}" =~ ^[0-9]+KiB$ ]]; then
+    local actual_kib="${actual_mem%KiB}" expected_kib=$((expected_gib * 1048576))
+    if [[ "${actual_kib}" == "${expected_kib}" ]]; then
+      installer_validation_item OK "VM-${role}-RAM" "Configured memory: ${expected_gib} GiB"
+    else
+      installer_validation_item FAIL "VM-${role}-RAM" "Expected ${expected_gib} GiB, libvirt reports ${actual_mem}." 'Check domain XML memory and the saved configuration.'
+    fi
+  elif [[ "${expected_gib}" =~ ^[1-9][0-9]*$ ]]; then
+    installer_validation_item WARN "VM-${role}-RAM" 'Could not read libvirt maximum memory consistently.'
+  else
+    installer_validation_item WARN "VM-${role}-RAM" 'No recorded positive memory target is available.'
+  fi
+  local disks
+  disks=$(virsh domblklist "${vm}" --details 2>/dev/null) || disks=""
+  if [[ -z "${disks}" ]] ||
+     ! printf '%s\n' "${disks}" | awk '$2=="disk" && $4!="" && $4!="-" {found=1} END {exit !found}'; then
+    installer_validation_item FAIL "VM-${role}-DISK" 'No attached libvirt disk with a backing source was verified.'
+  else
+    installer_validation_item OK "VM-${role}-DISK" 'At least one libvirt VM disk backing source is attached.'
+  fi
+}
+
+installer_validation_vm_disk_size() {
+  local vm="$1" role="$2" expected_gb="${3:-}" mount_dir="${4:-}" host_lv="${5:-}"
+  local disks source disk_real mount_real info bytes host_gb host_capacity_gb actual_gb
+  if ! command -v virsh >/dev/null 2>&1 || ! virsh dominfo "${vm}" >/dev/null 2>&1; then return 0; fi
+  disks=$(virsh domblklist "${vm}" --details 2>/dev/null) || disks=""
+  source=$(printf '%s\n' "${disks}" | awk '$2=="disk" && $4 ~ /^\// {print $4; exit}')
+  if [[ -z "${source}" ]]; then
+    installer_validation_item FAIL "VM-${role}-SIZE" 'Unable to identify a local guest disk backing path.'
+    return 0
+  fi
+  if [[ -n "${mount_dir}" ]]; then
+    disk_real=$(readlink -f "${source}" 2>/dev/null) || disk_real=''
+    mount_real=$(readlink -f "${mount_dir}" 2>/dev/null) || mount_real=''
+    if [[ -z "${mount_real}" || "${disk_real}" != "${mount_real}/"* ]]; then
+      installer_validation_item FAIL "VM-${role}-PATH" 'VM disk is not stored inside its expected host LV mount.' 'Check the domain disk backing source.'
+    else
+      installer_validation_item OK "VM-${role}-PATH" 'Guest disk is located on its expected host mount.'
+    fi
+  fi
+  if ! command -v qemu-img >/dev/null 2>&1; then
+    installer_validation_item WARN "VM-${role}-SIZE" 'qemu-img is missing; VM disk virtual capacity cannot be verified.'
+    return 0
+  fi
+  info=$(qemu-img info --output=json "${source}" 2>/dev/null) || {
+    installer_validation_item FAIL "VM-${role}-SIZE" 'Cannot read VM disk virtual capacity from qemu-img.'
+    return 0
+  }
+  bytes=$(printf '%s' "${info}" | tr -d '\n' | sed -n 's/.*"virtual-size"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+  if [[ ! "${bytes}" =~ ^[1-9][0-9]*$ ]]; then
+    installer_validation_item FAIL "VM-${role}-SIZE" 'VM disk has missing or invalid virtual capacity.'
+    return 0
+  fi
+  actual_gb=$(((bytes + 1073741823) / 1073741824))
+  if [[ "${expected_gb}" =~ ^[1-9][0-9]{0,5}$ ]]; then
+    if (( actual_gb < expected_gb )); then
+      installer_validation_item FAIL "VM-${role}-SIZE" "VM disk is ${actual_gb} GiB, less than the requested ${expected_gb} GiB." 'Review deployment disk allocation.'
+    elif (( actual_gb > expected_gb + (expected_gb + 9) / 10 )); then
+      installer_validation_item WARN "VM-${role}-SIZE" "VM disk is ${actual_gb} GiB, much larger than saved ${expected_gb} GiB."
+    else
+      installer_validation_item OK "VM-${role}-SIZE" "VM virtual disk capacity: ${actual_gb} GiB."
+    fi
+  else
+    installer_validation_item WARN "VM-${role}-SIZE" "Actual VM disk is ${actual_gb} GiB, but no saved disk target exists."
+  fi
+  if [[ -n "${host_lv}" && "${actual_gb}" =~ ^[1-9][0-9]*$ ]]; then
+    host_gb=$(lvs --noheadings --units g --nosuffix -o lv_size "${host_lv}" 2>/dev/null | awk 'NF {print int($1); exit}') || host_gb=''
+    if [[ "${host_gb}" =~ ^[1-9][0-9]*$ ]]; then
+      if (( actual_gb + 30 <= host_gb )); then
+        installer_validation_item OK "VM-${role}-HEADROOM" "Host LV ${host_gb} GiB leaves at least 30 GiB beyond guest virtual disk."
+      else
+        installer_validation_item FAIL "VM-${role}-HEADROOM" "Host LV ${host_gb} GiB is too small for guest ${actual_gb} GiB plus 30 GiB reserve."
+      fi
+    else
+      installer_validation_item WARN "VM-${role}-HEADROOM" 'Unable to query host logical volume capacity.'
+    fi
+  fi
+}
+
+installer_validation_vm_xml() {
+  local vm="$1" role="$2" attach_mode="${3:-none}" span_pcis="${4:-}" xml count expected
+  [[ -n "${vm}" ]] || return 0
+  if ! command -v virsh >/dev/null 2>&1 || ! virsh dominfo "${vm}" >/dev/null 2>&1; then
+    return 0
+  fi
+  xml=$(virsh dumpxml "${vm}" --inactive 2>/dev/null) || {
+    installer_validation_item FAIL "VM-${role}-XML" 'Unable to read saved libvirt VM XML.'
+    return 0
+  }
+  if printf '%s\n' "${xml}" | grep -Eq "<interface[[:space:]]+type=['\"](bridge|network)['\"]"; then
+    installer_validation_item OK "VM-${role}-NET" 'A bridged or libvirt network management NIC is defined.'
+  else
+    installer_validation_item FAIL "VM-${role}-NET" 'No expected virtio/network interface definition found.'
+  fi
+  if printf '%s\n' "${xml}" | grep -q '<vcpupin[[:space:]]'; then
+    installer_validation_item OK "VM-${role}-PIN" 'vCPU pinning rules are present in the libvirt XML.'
+  else
+    installer_validation_item WARN "VM-${role}-PIN" 'No vCPU pinning rules are present in the libvirt XML.' 'Review the CPU affinity step.'
+  fi
+  case "${attach_mode}" in
+    pci|sriov)
+      if [[ -z "${span_pcis//[[:space:]]/}" ]]; then
+        installer_validation_item INFO "VM-${role}-SPAN" 'No expected SPAN PCI list recorded; passthrough cannot be compared.'
+      else
+        count=$(printf '%s\n' "${xml}" | grep -c '<hostdev[[:space:]]' || true)
+        expected=$(wc -w <<< "${span_pcis}")
+        if (( count >= expected && count > 0 )); then
+          installer_validation_item OK "VM-${role}-SPAN" "Found ${count} hostdev interfaces for ${expected} expected PCI device(s)."
+        else
+          installer_validation_item FAIL "VM-${role}-SPAN" "Expected at least ${expected} passed-through PCI device(s), XML has ${count}." 'Review SPAN device selection and PCI passthrough.'
+        fi
+      fi
+      ;;
+    bridge)
+      if printf '%s\n' "${xml}" | grep -Eq "<interface[[:space:]]+type=['\"]bridge['\"]"; then
+        installer_validation_item OK "VM-${role}-SPAN" 'SPAN/network bridge interface exists.'
+      else
+        installer_validation_item WARN "VM-${role}-SPAN" 'SPAN/network bridge interface is absent.'
+      fi
+      ;;
+    *) installer_validation_item INFO "VM-${role}-SPAN" 'No optional passthrough verification requested.' ;;
+  esac
+}
+
+installer_validation_numa() {
+  local vm="$1" role="$2" node="$3" topology policy
+  [[ -d /sys/devices/system/node/node1 ]] || {
+    installer_validation_item INFO "NUMA-${role}" 'Single-node host: strict NUMA allocation is not required.'
+    return 0
+  }
+  policy=$(virsh numatune "${vm}" --config 2>/dev/null) || {
+    installer_validation_item FAIL "NUMA-${role}" 'Cannot read libvirt NUMA policy.' 'Review CPU affinity configuration.'
+    return 0
+  }
+  if printf '%s\n' "${policy}" | grep -Eiq 'mode[[:space:]]*:[[:space:]]*strict' &&
+     printf '%s\n' "${policy}" | grep -Eq "nodeset[[:space:]]*:[[:space:]]*${node}([[:space:]]|$)"; then
+    installer_validation_item OK "NUMA-${role}" "Strict NUMA memory binding to host node ${node} confirmed."
+  else
+    installer_validation_item FAIL "NUMA-${role}" "Expected strict NUMA node ${node} is not configured." 'Review CPU/NUMA affinity step.'
+  fi
+  local pin
+  pin=$(virsh vcpupin "${vm}" --config 2>/dev/null) || pin=""
+  if [[ -z "${pin}" || "${pin}" != *"CPU Affinity"* ]]; then
+    installer_validation_item WARN "NUMA-${role}-PIN" 'Per-vCPU CPU affinity could not be confirmed.'
+  else
+    installer_validation_item OK "NUMA-${role}-PIN" 'vCPU pinning list is available.'
+  fi
+}
+
+installer_validation_artifact() {
+  local code="$1" script_file="$2" image_file="$3" rc
+  if installer_validation_executable_script "${script_file}"; then
+    installer_validation_item OK "${code}-SCRIPT" 'Deployment script exists and passes Bash syntax and content checks.'
+  else
+    installer_validation_item FAIL "${code}-SCRIPT" "Missing/invalid deployment script: ${script_file}" 'Re-run the matching download step; reject HTML/login responses.'
+  fi
+  if installer_validation_qcow2 "${image_file}"; then
+    installer_validation_item OK "${code}-IMAGE" 'Matching QCOW2 image has a valid format and positive virtual size.'
+  else
+    rc=$?
+    if [[ "${rc}" -eq 2 ]]; then
+      installer_validation_item WARN "${code}-IMAGE" 'qemu-img is unavailable; downloaded QCOW2 format cannot be verified.'
+    else
+      installer_validation_item FAIL "${code}-IMAGE" "Missing, malformed or wrong-format QCOW2: ${image_file}" 'Re-run image download; confirm the selected product and version.'
+    fi
+  fi
+}
+
+installer_validation_host_resources() {
+  local profile="$1" cpu1="$2" mem1="$3" cpu2="${4:-0}" mem2="${5:-0}" value capacity hostcpus hostmem reserved_cpus reserved_mem
+  for value in "${cpu1}" "${mem1}" "${cpu2}" "${mem2}"; do
+    if [[ ! "${value}" =~ ^(0|[1-9][0-9]{0,5})$ ]]; then
+      installer_validation_item FAIL RESOURCE 'Saved VM resource values are missing or invalid.' 'Correct saved vCPU and memory settings.'
+      return 0
+    fi
+  done
+  if ! capacity=$(installer_host_budget 2>/dev/null); then
+    installer_validation_item WARN RESOURCE 'Cannot determine online CPU/RAM capacity.'
+    return 0
+  fi
+  read -r hostcpus hostmem reserved_cpus reserved_mem <<< "${capacity}"
+  if (( cpu1 < 1 || mem1 < 1 || cpu1 + cpu2 > hostcpus - reserved_cpus || mem1 + mem2 > hostmem - reserved_mem )); then
+    installer_validation_item FAIL RESOURCE "Combined VM request: $((cpu1+cpu2)) vCPUs and $((mem1+mem2)) GiB; safe host budget: $((hostcpus-reserved_cpus)) vCPUs and $((hostmem-reserved_mem)) GiB." 'Reduce allocated vCPUs/RAM; keep host reserves available.'
+  else
+    installer_validation_item OK RESOURCE "VM resources fit safe host budget ($((hostcpus-reserved_cpus)) vCPUs / $((hostmem-reserved_mem)) GiB)."
+  fi
+}
+
+installer_validation_report() {
+  local profile="${1:-${INSTALLER_PROFILE:-}}" os_id os_version kernel_package root_source root_vg version script image
+  local cpu_brand='' sensor_cpu='' sensor_mem='' aio_cpu='' aio_mem='' dl_cpu='' dl_mem='' da_cpu='' da_mem=''
+  local nat_mode='yes' guest_xml='' source=''
+  printf '[INFO] Full Configuration Validation\n'
+  printf '[INFO] Installer profile: %s\n' "${profile:-unknown}"
+  printf '[INFO] Checked at: %s\n' "$(date '+%F %T')"
+  printf '[INFO] Mode: read-only (no configuration, state, VM or disk modifications)\n'
+  printf '[INFO] DRY_RUN=%s does not suppress or simulate validation.\n\n' "${DRY_RUN:-1}"
+
+  case "${profile}" in
+    dp|aio-sensor|sensor) ;;
+    *) installer_validation_item FAIL PROFILE "Unsupported validation profile: ${profile:-unknown}"; return 0 ;;
+  esac
+
+  # Do not print or source the config here: it contains credentials.
+  if [[ -r "${CONFIG_FILE:-/nonexistent}" ]]; then
+    installer_validation_item OK CONFIG 'Installer configuration is readable (contents withheld).'
+  else
+    installer_validation_item FAIL CONFIG 'Installer configuration file is absent or unreadable.'
+  fi
+  if [[ -r "${STATE_FILE:-/nonexistent}" ]]; then
+    local completed step_end
+    completed=$(sed -n 's/^LAST_COMPLETED_STEP="//p' "${STATE_FILE}" 2>/dev/null | head -n 1)
+    completed="${completed%\"}"
+    step_end="${STEP_IDS[$((NUM_STEPS-1))]}"
+    if [[ "${completed}" == "${step_end}" ]]; then
+      installer_validation_item OK STATE "Last recorded installer step completed: ${completed}"
+    else
+      installer_validation_item WARN STATE "Last recorded step is ${completed:-unknown} (expected ${step_end})." 'Verify whether any steps were intentionally skipped.'
+    fi
+  else
+    installer_validation_item FAIL STATE 'Installer state file is missing or unreadable.'
+  fi
+
+  os_id=$(installer_validation_os_field ID 2>/dev/null) || os_id=''
+  os_version=$(installer_validation_os_field VERSION_ID 2>/dev/null) || os_version=''
+  if [[ "${os_id}" != ubuntu ]]; then
+    installer_validation_item FAIL OS "Unsupported host OS: ${os_id:-unknown}" 'Check the supported Ubuntu installation requirements.'
+  else
+    installer_validation_item OK OS "Ubuntu ${os_version:-unknown} detected."
+  fi
+  case "${os_version}" in
+    20.04|22.04|24.04) kernel_package="linux-generic-hwe-${os_version}" ;;
+    26.04) kernel_package=linux-generic ;;
+    *) kernel_package='' ;;
+  esac
+  if [[ -z "${kernel_package}" ]]; then
+    installer_validation_item WARN KERNEL 'No validated HWE package rule exists for this Ubuntu version.'
+  elif installer_validation_installed "${kernel_package}"; then
+    installer_validation_item OK KERNEL "Required kernel meta-package installed: ${kernel_package}"
+  else
+    installer_validation_item FAIL KERNEL "Kernel meta-package missing: ${kernel_package}" 'Review the kernel installation step and active kernel.'
+  fi
+  if [[ -c /dev/kvm ]]; then
+    installer_validation_item OK KVM 'Hardware acceleration device /dev/kvm is available.'
+  else
+    installer_validation_item FAIL KVM '/dev/kvm is missing or is not a character device.' 'Check CPU virtualization and BIOS settings.'
+  fi
+  if installer_validation_installed ifupdown; then
+    installer_validation_item OK IFUPDOWN 'ifupdown package is installed.'
+  else
+    installer_validation_item FAIL IFUPDOWN 'ifupdown package is missing.'
+  fi
+  if command -v systemctl >/dev/null 2>&1 &&
+     { systemctl is-active --quiet libvirtd 2>/dev/null || systemctl is-active --quiet virtqemud.socket 2>/dev/null; }; then
+    installer_validation_item OK LIBVIRT 'libvirt daemon or virtqemud socket is active.'
+  else
+    installer_validation_item FAIL LIBVIRT 'libvirt daemon/socket is not active.' 'Review the KVM/libvirt installation step.'
+  fi
+
+  if [[ "${profile}" == sensor && "${SENSOR_NET_MODE:-nat}" == bridge ]]; then nat_mode=no; fi
+  if [[ "${profile}" == sensor && "${nat_mode}" == no ]]; then
+    installer_validation_interface host host-uplink
+    installer_validation_interface data sensor-data
+    installer_validation_interface br-data sensor-bridge
+  else
+    installer_validation_interface mgt management
+    installer_validation_interface hostmgmt host-access no
+    if [[ "${profile}" == dp ]]; then
+      installer_validation_interface cltr0 cluster
+    fi
+  fi
+  if [[ "${nat_mode}" == yes ]]; then
+    installer_validation_interface virbr0 NAT-bridge
+    if command -v virsh >/dev/null 2>&1 && virsh net-info default 2>/dev/null | grep -Eq 'Active:[[:space:]]*yes'; then
+      installer_validation_item OK NAT 'Default libvirt NAT network is active.'
+    else
+      installer_validation_item FAIL NAT 'Default libvirt NAT network is missing or inactive.'
+    fi
+    local ip_forward
+    ip_forward=$(sysctl -n net.ipv4.ip_forward 2>/dev/null) || ip_forward=''
+    if [[ "${ip_forward}" == 1 ]]; then
+      installer_validation_item OK FORWARD 'IPv4 packet forwarding is enabled.'
+    else
+      installer_validation_item FAIL FORWARD 'IPv4 packet forwarding is not enabled.' 'Review kernel networking tuning.'
+    fi
+  else
+    installer_validation_item INFO NAT 'Bridge network mode selected; NAT checks do not apply.'
+  fi
+  if [[ "${profile}" == dp ]]; then
+    local cluster_mode="${CLUSTER_NIC_TYPE:-BRIDGE}"
+    if [[ "${cluster_mode}" == SRIOV ]]; then
+      if [[ -d /sys/kernel/iommu_groups ]] && ls -A /sys/kernel/iommu_groups 2>/dev/null | grep -q .; then
+        installer_validation_item OK IOMMU 'IOMMU groups are present for SR-IOV.'
+      else
+        installer_validation_item FAIL IOMMU 'No IOMMU groups found for SR-IOV deployment.'
+      fi
+    else
+      installer_validation_item INFO IOMMU 'Cluster bridge mode; SR-IOV is not mandatory.'
+    fi
+  fi
+
+  local ksm='' swap_count=''
+  if [[ -r /sys/kernel/mm/ksm/run ]]; then
+    ksm=$(cat /sys/kernel/mm/ksm/run 2>/dev/null) || ksm=''
+    if [[ "${ksm}" == 0 ]]; then
+      installer_validation_item OK KSM 'Kernel samepage merging is disabled.'
+    else
+      installer_validation_item WARN KSM 'Kernel samepage merging is not disabled.' 'Review kernel tuning.'
+    fi
+  else
+    installer_validation_item INFO KSM 'Kernel KSM runtime flag is unavailable.'
+  fi
+  if command -v swapon >/dev/null 2>&1; then
+    swap_count=$(swapon --noheadings --show=NAME 2>/dev/null | wc -l)
+    if [[ "${swap_count}" =~ ^[[:space:]]*0$ ]]; then
+      installer_validation_item OK SWAP 'Active swap devices: 0'
+    else
+      installer_validation_item WARN SWAP 'Swap is currently active.' 'Review optional swap disablement.'
+    fi
+  fi
+  if command -v sysctl >/dev/null 2>&1; then
+    local min_free
+    min_free=$(sysctl -n vm.min_free_kbytes 2>/dev/null) || min_free=''
+    if [[ "${min_free}" == 1048576 ]]; then
+      installer_validation_item OK TUNING 'vm.min_free_kbytes matches the installer value.'
+    else
+      installer_validation_item WARN TUNING "vm.min_free_kbytes differs from installer target (actual: ${min_free:-unknown})."
+    fi
+  fi
+  installer_validation_service ntpsec TIMESYNC no
+  if [[ -x /etc/libvirt/hooks/qemu ]]; then
+    installer_validation_item OK HOOK 'QEMU hook is executable.'
+  else
+    installer_validation_item WARN HOOK 'QEMU hook is missing or not executable.' 'Review the libvirt hooks step.'
+  fi
+  if [[ "${nat_mode}" == yes ]]; then
+    if [[ -x /etc/libvirt/hooks/network ]]; then
+      installer_validation_item OK NETWORK-HOOK 'libvirt network hook is executable.'
+    else
+      installer_validation_item WARN NETWORK-HOOK 'libvirt NAT network hook is missing or not executable.'
+    fi
+  fi
+
+  root_source=$(findmnt -nr -o SOURCE / 2>/dev/null) || root_source=''
+  root_vg=$(lvs --noheadings -o vg_name "${root_source}" 2>/dev/null | awk 'NF {print $1; exit}') || root_vg=''
+  if [[ -z "${root_vg}" ]]; then
+    installer_validation_item FAIL ROOT-VG 'Root filesystem LVM group could not be identified.' 'Do not assume the VG is ubuntu-vg; inspect the actual filesystem.'
+  else
+    installer_validation_item OK ROOT-VG "Detected root VG: ${root_vg}"
+  fi
+
+  case "${profile}" in
+    dp)
+      if [[ -n "${root_vg}" ]]; then
+        installer_validation_mount /stellar/dl "${root_vg}/lv_dl_root" DL
+        installer_validation_mount /stellar/da "${root_vg}/lv_da_root" DA
+      fi
+      dl_cpu="${DL_VCPUS:-42}"; dl_mem="${DL_MEMORY_GB:-136}"
+      da_cpu="${DA_VCPUS:-46}"; da_mem="${DA_MEMORY_GB:-80}"
+      installer_validation_host_resources dp "${dl_cpu}" "${dl_mem}" "${da_cpu}" "${da_mem}"
+      local dl_name="${DL_HOSTNAME:-${DL_VM_NAME:-dl-master}}"
+      local da_name="${DA_HOSTNAME:-${DA_VM_NAME:-da-master}}"
+      installer_validation_vm "${dl_name}" "${dl_cpu}" "${dl_mem}" DL
+      installer_validation_vm_disk_size "${dl_name}" DL "${DL_DISK_GB:-500}" /stellar/dl "${root_vg:+${root_vg}/lv_dl_root}"
+      installer_validation_vm "${da_name}" "${da_cpu}" "${da_mem}" DA
+      installer_validation_vm_disk_size "${da_name}" DA "${DA_DISK_GB:-500}" /stellar/da "${root_vg:+${root_vg}/lv_da_root}"
+      local dp_span_mode=none
+      if [[ "${CLUSTER_NIC_TYPE:-BRIDGE}" == SRIOV ]]; then dp_span_mode=sriov; fi
+      installer_validation_vm_xml "${dl_name}" DL "${dp_span_mode}" "${CLTR0_NIC_PCI:-}"
+      installer_validation_vm_xml "${da_name}" DA "${dp_span_mode}" "${CLTR0_NIC_PCI:-}"
+      version="${DP_VERSION:-}"
+      if [[ ! "${version}" =~ ^[0-9]+([.][0-9]+){1,3}$ ]]; then
+        installer_validation_item FAIL VERSION 'DP_VERSION is invalid or unset.'
+      else
+        script=virt_deploy_uvp_centos.sh
+        image="aella-dataprocessor-${version}.qcow2"
+        if dpkg --compare-versions "${version}" ge 6.5.0; then
+          script=virt_deploy_uvp_ubuntu2404.sh
+          image="aella-dataprocessor-ubuntu2404-${version}.qcow2"
+        fi
+        installer_validation_artifact DP "/stellar/dl/images/${script}" "/stellar/dl/images/${image}"
+        installer_validation_artifact DA "/stellar/da/images/${script}" "/stellar/da/images/${image}"
+      fi
+      if installer_validation_installed nfs-kernel-server; then
+        installer_validation_service nfs-server NFS no
+        local export_dir="${NFS_BACKUP_EXPORT_DIR:-/stellarcyber}" export_line=''
+        if [[ ! -d "${export_dir}" || ! -r /etc/exports ]]; then
+          installer_validation_item FAIL NFS-EXPORT 'NFS backup export path or exports file is missing.'
+        else
+          export_line=$(awk -v dir="${export_dir}" '$1==dir && $1 !~ /^#/ {print; exit}' /etc/exports)
+          if [[ -z "${export_line}" ]]; then
+            installer_validation_item FAIL NFS-EXPORT 'NFS export directory is not configured in /etc/exports.'
+          else
+            installer_validation_item OK NFS-EXPORT 'NFS export directory has an active /etc/exports declaration.'
+          fi
+          local permissions=''
+          permissions=$(stat -c '%U:%G %a' "${export_dir}" 2>/dev/null) || permissions=''
+          if [[ "${permissions}" == 'stellar:stellar 755' ]]; then
+            installer_validation_item OK NFS-PERMISSIONS 'Backup export ownership and permissions match installation defaults.'
+          else
+            installer_validation_item WARN NFS-PERMISSIONS "Backup export permissions differ from expected stellar:stellar 755 (actual: ${permissions:-unknown})."
+          fi
+        fi
+      else
+        installer_validation_item INFO NFS 'Optional NFS backup service is not installed.'
+      fi
+      ;;
+    aio-sensor)
+      if [[ -n "${root_vg}" ]]; then
+        installer_validation_mount /stellar/aio "${root_vg}/lv_aio_root" AIO
+        installer_validation_mount /var/lib/libvirt/images/mds "${root_vg}/lv_sensor_root_mds" SENSOR
+      fi
+      aio_cpu="${AIO_VCPUS:-${AIO_VCPUS_PER_VM:-}}"; aio_mem="${AIO_MEMORY_GB:-}"
+      sensor_cpu="${SENSOR_VCPUS:-${SENSOR_VCPUS_PER_VM:-}}"
+      sensor_mem="${SENSOR_MEMORY_MB:-${SENSOR_MEMORY_MB_PER_VM:-}}"
+      if [[ "${sensor_mem}" =~ ^[1-9][0-9]*$ ]]; then
+        sensor_mem=$(((sensor_mem + 1023) / 1024))
+      else sensor_mem=''; fi
+      installer_validation_host_resources aio-sensor "${aio_cpu}" "${aio_mem}" "${sensor_cpu}" "${sensor_mem}"
+      installer_validation_vm "${AIO_HOSTNAME:-aio}" "${aio_cpu}" "${aio_mem}" AIO
+      installer_validation_vm_disk_size "${AIO_HOSTNAME:-aio}" AIO "${AIO_DISK_GB:-}" /stellar/aio "${root_vg:+${root_vg}/lv_aio_root}"
+      installer_validation_vm mds "${sensor_cpu}" "${sensor_mem}" SENSOR
+      installer_validation_vm_disk_size mds SENSOR "${SENSOR_DISK_SIZE_GB:-}" /var/lib/libvirt/images/mds "${root_vg:+${root_vg}/lv_sensor_root_mds}"
+      installer_validation_vm_xml "${AIO_HOSTNAME:-aio}" AIO none
+      installer_validation_vm_xml mds SENSOR "${SPAN_ATTACH_MODE:-pci}" "${SENSOR_SPAN_VF_PCIS_MDS:-${SENSOR_SPAN_VF_PCIS:-}}"
+      if command -v virsh >/dev/null 2>&1 && virsh dominfo "${AIO_HOSTNAME:-aio}" >/dev/null 2>&1; then installer_validation_numa "${AIO_HOSTNAME:-aio}" AIO 0; fi
+      if command -v virsh >/dev/null 2>&1 && virsh dominfo mds >/dev/null 2>&1; then installer_validation_numa mds SENSOR 1; fi
+      version="${AIO_VERSION:-${DP_VERSION:-}}"
+      if [[ "${version}" =~ ^[0-9]+([.][0-9]+){1,3}$ ]]; then
+        installer_validation_artifact AIO /stellar/aio/images/virt_deploy_uvp_centos.sh "/stellar/aio/images/aella-dataprocessor-${version}.qcow2"
+      else
+        installer_validation_item FAIL VERSION 'AIO_VERSION is invalid or unset.'
+      fi
+      version="${SENSOR_VERSION:-}"
+      if [[ "${version}" =~ ^[0-9]+([.][0-9]+){1,3}$ ]]; then
+        installer_validation_artifact SENSOR /var/lib/libvirt/images/mds/images/virt_deploy_modular_ds.sh "/var/lib/libvirt/images/mds/images/aella-modular-ds-${version}.qcow2"
+      else
+        installer_validation_item FAIL SENSOR-VERSION 'SENSOR_VERSION is invalid or unset.'
+      fi
+      ;;
+    sensor)
+      if [[ -n "${root_vg}" ]]; then
+        installer_validation_mount /var/lib/libvirt/images/mds "${root_vg}/lv_sensor_root" SENSOR
+      fi
+      sensor_cpu="${SENSOR_VCPUS:-}"
+      sensor_mem="${SENSOR_MEMORY_MB:-}"
+      if [[ "${sensor_mem}" =~ ^[1-9][0-9]*$ ]]; then
+        sensor_mem=$(((sensor_mem + 1023) / 1024))
+      else sensor_mem=''; fi
+      installer_validation_host_resources sensor "${sensor_cpu}" "${sensor_mem}"
+      installer_validation_vm mds "${sensor_cpu}" "${sensor_mem}" SENSOR
+      installer_validation_vm_disk_size mds SENSOR "${SENSOR_DISK_SIZE_GB:-}" /var/lib/libvirt/images/mds "${root_vg:+${root_vg}/lv_sensor_root}"
+      installer_validation_vm_xml mds SENSOR "${SPAN_ATTACH_MODE:-pci}" "${SENSOR_SPAN_VF_PCIS:-}"
+      version="${SENSOR_VERSION:-}"
+      if [[ "${version}" =~ ^[0-9]+([.][0-9]+){1,3}$ ]]; then
+        installer_validation_artifact SENSOR /var/lib/libvirt/images/mds/images/virt_deploy_modular_ds.sh "/var/lib/libvirt/images/mds/images/aella-modular-ds-${version}.qcow2"
+      else
+        installer_validation_item FAIL SENSOR-VERSION 'SENSOR_VERSION is invalid or unset.'
+      fi
+      ;;
+  esac
+
+  if [[ -x /usr/local/bin/aella_cli && -x /opt/dp_cli_venv/bin/python ]]; then
+    installer_validation_item OK CLI 'DP Appliance CLI entry point and virtual environment are present.'
+  else
+    installer_validation_item FAIL CLI 'DP Appliance CLI installation is incomplete.' 'Review the CLI installation step.'
+  fi
+}
+
+build_validation_summary() {
+  local report="$1" ok=0 warn=0 fail=0 info=0 state
+  [[ -r "${report}" ]] || { printf '[FAIL] Validation report unavailable.\n'; return 1; }
+  ok=$(awk '/^\[OK\]/ {n++} END {print n+0}' "${report}")
+  warn=$(awk '/^\[WARN\]/ {n++} END {print n+0}' "${report}")
+  fail=$(awk '/^\[FAIL\]/ {n++} END {print n+0}' "${report}")
+  info=$(awk '/^\[INFO\]/ {n++} END {print n+0}' "${report}")
+  state=PASS
+  (( fail > 0 )) && state=FAIL
+  if (( fail == 0 && warn > 0 )); then state=WARN; fi
+  printf 'Full Configuration Validation\n'
+  printf 'Overall status: [%s]\n' "${state}"
+  printf 'Checks: OK=%s  WARN=%s  FAIL=%s  INFO=%s\n\n' "${ok}" "${warn}" "${fail}" "${info}"
+  if (( fail > 0 )); then
+    printf 'Blocking checks must be corrected before considering the installation valid.\n'
+  elif (( warn > 0 )); then
+    printf 'No blocking checks failed, but warnings need review.\n'
+  else
+    printf 'All required checks completed successfully.\n'
+  fi
+  printf '\nIssues and recommended actions:\n'
+  if (( fail + warn == 0 )); then
+    printf 'No failures or warnings detected.\n'
+  else
+    awk '/^\[(FAIL|WARN)\]/ { print; show=1; next }
+         /^       Action:/ && show {print; next}
+         {show=0}' "${report}"
+  fi
+  printf '\nChoose Yes to view all detailed checks, or No to return to the main menu.\n'
+}
+
+menu_full_validation() {
+  local profile="${INSTALLER_PROFILE:-}" report_file summary_file rc=0
+  report_file=$(mktemp /tmp/xdr-validation-detail.XXXXXXXX) || return 1
+  summary_file=$(mktemp /tmp/xdr-validation-summary.XXXXXXXX) || {
+    rm -f -- "${report_file}"
+    return 1
+  }
+  # No load_config, load_state, host mutation or shell option toggling is permitted.
+  if ! installer_validation_report "${profile}" > "${report_file}"; then
+    printf '[FAIL] Validation engine failed unexpectedly.\n' >> "${report_file}"
+  fi
+  if ! build_validation_summary "${report_file}" > "${summary_file}"; then
+    rm -f -- "${report_file}" "${summary_file}"
+    return 1
+  fi
+  show_textbox 'Full Configuration Validation' "${summary_file}"
+  if whiptail_yesno 'Full Configuration Validation - Details' 'View the full read-only validation report?'; then
+    show_textbox 'Full Configuration Validation - Details' "${report_file}"
+  fi
+  rm -f -- "${report_file}" "${summary_file}"
+  return 0
+}
+# END GENERATED INSTALLER VALIDATION
 
 # Calculate whiptail menu dimensions dynamically
-calc_menu_size() {
-  local item_count="$1"  # Number of menu items
-  local min_width="${2:-80}"  # Minimum width (default 80)
-  local min_height="${3:-10}"  # Minimum menu height (default 10)
-  
-  local HEIGHT WIDTH MENU_HEIGHT
-  
-  # Get terminal size
-  if command -v tput >/dev/null 2>&1; then
-    HEIGHT=$(tput lines)
-    WIDTH=$(tput cols)
-  else
-    HEIGHT=25
-    WIDTH=100
-  fi
-  
-  [ -z "${HEIGHT}" ] && HEIGHT=25
-  [ -z "${WIDTH}" ] && WIDTH=100
-  
-  # Calculate dialog height (leave space for title, message, buttons)
-  # Title: ~1 line, Message: ~2-3 lines, Buttons: ~2 lines, Padding: ~2 lines
-  local dialog_height=$((HEIGHT - 8))
-  [ "${dialog_height}" -lt 15 ] && dialog_height=15
-  
-  # Calculate menu height (number of items + some padding)
-  MENU_HEIGHT=$((item_count + 2))
-  [ "${MENU_HEIGHT}" -lt "${min_height}" ] && MENU_HEIGHT="${min_height}"
-  # Don't exceed dialog height minus message/button space
-  local max_menu_height=$((dialog_height - 6))
-  [ "${MENU_HEIGHT}" -gt "${max_menu_height}" ] && MENU_HEIGHT="${max_menu_height}"
-  
-  # Calculate dialog width (use most of terminal width, but respect minimum)
-  local dialog_width=$((WIDTH - 10))
-  [ "${dialog_width}" -lt "${min_width}" ] && dialog_width="${min_width}"
-  # Don't exceed terminal width too much
-  [ "${dialog_width}" -gt 120 ] && dialog_width=120
-  
-  echo "${dialog_height} ${dialog_width} ${MENU_HEIGHT}"
-}
 
 # Calculate whiptail dialog dimensions for simple dialogs (msgbox, yesno, inputbox, etc.)
-calc_dialog_size() {
-  local min_height="${1:-10}"  # Minimum height
-  local min_width="${2:-70}"   # Minimum width
-  
-  local HEIGHT WIDTH
-  
-  # Get terminal size
-  if command -v tput >/dev/null 2>&1; then
-    HEIGHT=$(tput lines)
-    WIDTH=$(tput cols)
-  else
-    HEIGHT=25
-    WIDTH=100
-  fi
-  
-  [ -z "${HEIGHT}" ] && HEIGHT=25
-  [ -z "${WIDTH}" ] && WIDTH=100
-  
-  # Calculate dialog height - use more of terminal height for better centering
-  # Reserve minimal space for title/buttons to allow message to be more centered
-  local dialog_height=$((HEIGHT - 2))
-  [ "${dialog_height}" -lt "${min_height}" ] && dialog_height="${min_height}"
-  # Don't limit max height too much - allow larger dialogs for better centering
-  [ "${dialog_height}" -gt 35 ] && dialog_height=35  # Increased max reasonable height
-  
-  # Calculate dialog width (use most of terminal width, but respect minimum)
-  local dialog_width=$((WIDTH - 6))
-  [ "${dialog_width}" -lt "${min_width}" ] && dialog_width="${min_width}"
-  [ "${dialog_width}" -gt 100 ] && dialog_width=100  # Max reasonable width
-  
-  echo "${dialog_height} ${dialog_width}"
-}
 
 # Center-align message text by adding empty lines
-center_message() {
-  local msg="$1"
-  echo "\n\n${msg}\n"
-}
 
 # Center-align menu by calculating proper spacing based on terminal height
-center_menu_message() {
-  local msg="$1"
-  local menu_height="$2"  # Height of the menu dialog
-  
-  local HEIGHT
-  if command -v tput >/dev/null 2>&1; then
-    HEIGHT=$(tput lines)
-  else
-    HEIGHT=25
-  fi
-  
-  [ -z "${HEIGHT}" ] && HEIGHT=25
-  
-  # Calculate how many empty lines to add at top to center the menu
-  # whiptail menu structure:
-  # - Title: 1 line
-  # - Message area: variable (our msg)
-  # - Menu list: menu_list_height lines
-  # - Buttons: 2 lines
-  # - Border: 2 lines (top + bottom)
-  # Total dialog height = menu_height (which includes all of the above)
-  
-  # We want to center the entire dialog box, not just the message
-  # Calculate top padding: (terminal_height - dialog_height) / 2
-  # But leave some margin (about 2-3 lines)
-  local margin=3
-  local available_height=$((HEIGHT - margin * 2))
-  
-  # Calculate top padding to center the dialog
-  local top_padding=0
-  if [[ "${available_height}" -gt "${menu_height}" ]]; then
-    top_padding=$(( (available_height - menu_height) / 2 ))
-    # Ensure we have at least some padding, but not too much
-    [[ "${top_padding}" -lt 2 ]] && top_padding=2
-    [[ "${top_padding}" -gt 15 ]] && top_padding=15
-  else
-    # If menu is larger than available space, use minimal padding
-    top_padding=2
-  fi
-  
-  # Build padding string with newlines
-  local padding=""
-  local i
-  for ((i=0; i<top_padding; i++)); do
-    padding+="\n"
-  done
-  
-  echo "${padding}${msg}"
-}
 
 # Wrapper function for whiptail msgbox with dynamic sizing, centering, and ESC handling
-whiptail_msgbox() {
-  local title="$1"
-  local message="$2"
-  local min_height="${3:-10}"
-  local min_width="${4:-70}"
-  
-  # Calculate dialog size dynamically
-  local dialog_dims
-  dialog_dims=$(calc_dialog_size "${min_height}" "${min_width}")
-  local dialog_height dialog_width
-  read -r dialog_height dialog_width <<< "${dialog_dims}"
-  
-  # Center-align message
-  local centered_msg
-  centered_msg=$(center_message "${message}")
-  
-  # Show dialog (ESC key won't exit script - just returns)
-  whiptail --title "${title}" --msgbox "${centered_msg}" "${dialog_height}" "${dialog_width}" || true
-}
 
 # Wrapper function for whiptail yesno with dynamic sizing, centering, and ESC handling
-whiptail_yesno() {
-  local title="$1"
-  local message="$2"
-  local min_height="${3:-10}"
-  local min_width="${4:-70}"
-  
-  # Calculate dialog size dynamically
-  local dialog_dims
-  dialog_dims=$(calc_dialog_size "${min_height}" "${min_width}")
-  local dialog_height dialog_width
-  read -r dialog_height dialog_width <<< "${dialog_dims}"
-  
-  # Center-align message
-  local centered_msg
-  centered_msg=$(center_message "${message}")
-  
-  # Show dialog and return exit code (ESC returns 1, but we handle it gracefully)
-  whiptail --title "${title}" --yesno "${centered_msg}" "${dialog_height}" "${dialog_width}"
-  local rc=$?
-  # Return 0 for ESC (don't exit script), 0 for Yes, 1 for No
-  return ${rc}
-}
 
 # Wrapper function for whiptail inputbox with dynamic sizing, centering, and ESC handling
-whiptail_inputbox() {
-  local title="$1"
-  local message="$2"
-  local default_value="${3:-}"
-  local min_height="${4:-10}"
-  local min_width="${5:-70}"
-  
-  # Calculate dialog size dynamically
-  local dialog_dims
-  dialog_dims=$(calc_dialog_size "${min_height}" "${min_width}")
-  local dialog_height dialog_width
-  read -r dialog_height dialog_width <<< "${dialog_dims}"
-  
-  # Center-align message
-  local centered_msg
-  centered_msg=$(center_message "${message}")
-  
-  # Show dialog and capture output
-  local result
-  result=$(whiptail --title "${title}" --inputbox "${centered_msg}" "${dialog_height}" "${dialog_width}" "${default_value}" 3>&1 1>&2 2>&3)
-  local rc=$?
-  # Return empty string for ESC, actual value otherwise
-  if [[ ${rc} -ne 0 ]]; then
-    echo ""
-    return 1
-  fi
-  echo "${result}"
-  return 0
-}
 
 # Wrapper function for whiptail passwordbox with dynamic sizing, centering, and ESC handling
-whiptail_passwordbox() {
-  local title="$1"
-  local message="$2"
-  local default_value="${3:-}"
-  local min_height="${4:-10}"
-  local min_width="${5:-70}"
-  
-  # Calculate dialog size dynamically
-  local dialog_dims
-  dialog_dims=$(calc_dialog_size "${min_height}" "${min_width}")
-  local dialog_height dialog_width
-  read -r dialog_height dialog_width <<< "${dialog_dims}"
-  
-  # Center-align message
-  local centered_msg
-  centered_msg=$(center_message "${message}")
-  
-  # Show dialog and capture output
-  local result
-  result=$(whiptail --title "${title}" --passwordbox "${centered_msg}" "${dialog_height}" "${dialog_width}" "${default_value}" 3>&1 1>&2 2>&3)
-  local rc=$?
-  # Return empty string for ESC, actual value otherwise
-  if [[ ${rc} -ne 0 ]]; then
-    echo ""
-    return 1
-  fi
-  echo "${result}"
-  return 0
-}
 
 # Shared whiptail textbox helper (scrollable)
-show_textbox() {
-  local title="$1"
-  local file="$2"
-  local HEIGHT WIDTH
-
-  if command -v tput >/dev/null 2>&1; then
-    HEIGHT=$(tput lines)
-    WIDTH=$(tput cols)
-  else
-    HEIGHT=25
-    WIDTH=100
-  fi
-
-  [ -z "${HEIGHT}" ] && HEIGHT=25
-  [ -z "${WIDTH}" ] && WIDTH=100
-  [ "${HEIGHT}" -lt 15 ] && HEIGHT=15
-  [ "${WIDTH}" -lt 60 ] && WIDTH=60
-
-  if ! whiptail --title "${title}" \
-                --scrolltext \
-                --textbox "${file}" $((HEIGHT-4)) $((WIDTH-4)); then
-    # Ignore cancel (ESC) and simply return
-    :
-  fi
-}
 
 #######################################
 # View long output via less (color + safe for set -e / set -u)
@@ -411,38 +1098,9 @@ show_paged() {
 # Common utility functions
 #######################################
 
-log() {
-  local msg="$1"
-  echo "[$(date '+%F %T')] $msg" | tee -a "${LOG_FILE}"
-}
 
 # Run command in DRY_RUN-aware mode
-run_cmd() {
-  local cmd="$*"
-  if [[ "${DRY_RUN}" -eq 1 ]]; then
-    log "[DRY-RUN] ${cmd}"
-  else
-    log "[RUN] ${cmd}"
-    eval "${cmd}"
-  fi
-}
 
-run_cmd_linkscan() {
-  local cmd="$*"
-
-  if [[ "${DRY_RUN}" -eq 1 && "${STEP01_LINK_SCAN_REAL:-1}" -ne 1 ]]; then
-    log "[DRY-RUN] ${cmd}"
-    return 0
-  fi
-
-  log "[RUN-LINKSCAN] ${cmd}"
-  eval "${cmd}" 2>&1 | tee -a "${LOG_FILE}"
-  local exit_code="${PIPESTATUS[0]}"
-  if [[ "${exit_code}" -ne 0 ]]; then
-    log "[ERROR] Link-scan command failed (exit code: ${exit_code}): ${cmd}"
-  fi
-  return "${exit_code}"
-}
 
 # Cross-installer preflight. Each installer remains independently downloadable.
 installer_partition_one() {
@@ -468,35 +1126,6 @@ installer_verify_data_disk() {
 }
 
 # Reserve at least 4 GiB or 12% RAM and up to four host vCPUs.
-installer_vm_budget_check() {
-  local role="$1" vm_cpus="$2" vm_mem_gb="$3" peer_cpus="${4:-0}" peer_mem_gb="${5:-0}"
-  local v host_cpus host_mem_gb keep_cpus keep_mem_gb
-  for v in "${vm_cpus}" "${vm_mem_gb}" "${peer_cpus}" "${peer_mem_gb}"; do
-    [[ "${v}" =~ ^(0|[1-9][0-9]{0,5})$ ]] || { log "[ERROR] ${role}: invalid resource value '${v}'"; return 1; }
-  done
-  if (( vm_cpus < 1 || vm_mem_gb < 1 )); then
-    log "[ERROR] ${role}: vCPU and RAM allocations must be positive"
-    return 1
-  fi
-  host_cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 0)
-  host_mem_gb=$(awk '/^MemTotal:/ {print int($2 / 1048576); exit}' /proc/meminfo)
-  if [[ ! "${host_cpus}" =~ ^[1-9][0-9]*$ || ! "${host_mem_gb}" =~ ^[1-9][0-9]*$ ]]; then
-    log "[ERROR] ${role}: host resource discovery failed"
-    return 1
-  fi
-  keep_cpus=4
-  (( host_cpus < 8 )) && keep_cpus=2
-  (( host_cpus < 4 )) && keep_cpus=1
-  keep_mem_gb=$(( (host_mem_gb * 12 + 99) / 100 ))
-  (( keep_mem_gb < 4 )) && keep_mem_gb=4
-  if (( vm_cpus + peer_cpus > host_cpus - keep_cpus ||
-        vm_mem_gb + peer_mem_gb > host_mem_gb - keep_mem_gb )); then
-    log "[ERROR] ${role}: requested ${vm_cpus}+${peer_cpus} vCPU, ${vm_mem_gb}+${peer_mem_gb} GiB; host budget ${host_cpus}-${keep_cpus} vCPU, ${host_mem_gb}-${keep_mem_gb} GiB"
-    return 1
-  fi
-  log "[PREFLIGHT] ${role}: vCPU/RAM budget verified"
-  return 0
-}
 
 append_fstab_if_missing() {
   local line="$1"
@@ -674,7 +1303,7 @@ load_config() {
   : "${CLTR0_NIC:=}"
   : "${HOST_NIC:=}"
   : "${DATA_SSD_LIST:=}"
-  
+
   # Load renamed interface names if available
   : "${MGT_NIC_RENAMED:=}"
   : "${CLTR0_NIC_RENAMED:=}"
@@ -1012,13 +1641,6 @@ version_lt() { dpkg --compare-versions "$1" lt "$2"; }
 #######################################
 # NIC identity helpers (PCI/MAC/resolve)
 #######################################
-normalize_pci() {
-  # Accept "8b:00.1" or "0000:8b:00.1"
-  local p="$1"
-  if [[ -z "$p" ]]; then echo ""; return 0; fi
-  if [[ "$p" =~ ^0000: ]]; then echo "$p"; return 0; fi
-  echo "0000:${p}"
-}
 
 get_if_pci() {
   local ifname="$1"
@@ -1154,9 +1776,9 @@ apply_pdf_xml_patch() {
   # If raw file doesn't exist but qcow2 does, perform conversion
   if [[ ! -f "${disk_path}" ]] && [[ -f "${qcow_disk}" ]]; then
     log "[PATCH] Converting QCOW2 -> RAW... (${qcow_disk} -> ${disk_path})"
-    run_cmd "qemu-img convert -f qcow2 -O raw ${qcow_disk} ${disk_path}"
+    run_cmd "qemu-img convert -f qcow2 -O raw ${qcow_disk} ${disk_path}" || return $?
     # Remove original qcow2 (free space)
-    run_cmd "rm -f ${qcow_disk}"
+    run_cmd "rm -f ${qcow_disk}" || return $?
   elif [[ -f "${disk_path}" ]]; then
     log "[PATCH] RAW file already exists, skipping conversion: ${disk_path}"
   else
@@ -1168,9 +1790,9 @@ apply_pdf_xml_patch() {
   local nvram_path="/var/lib/libvirt/qemu/nvram/${vm_name}_VARS.fd"
   if [[ ! -f "${nvram_path}" ]]; then
     log "[PATCH] Copying OVMF VARS file (/usr/share/OVMF/OVMF_VARS_4M.fd)"
-    run_cmd "cp /usr/share/OVMF/OVMF_VARS_4M.fd ${nvram_path}"
-    run_cmd "chmod 600 ${nvram_path}"
-    run_cmd "chown libvirt-qemu:kvm ${nvram_path}"
+    run_cmd "cp /usr/share/OVMF/OVMF_VARS_4M.fd ${nvram_path}" || return $?
+    run_cmd "chmod 600 ${nvram_path}" || return $?
+    run_cmd "chown libvirt-qemu:kvm ${nvram_path}" || return $?
   fi
 
   # 4. Create Cloud-Init ISO (for automatic partition expansion)
@@ -1191,7 +1813,7 @@ bootcmd:
 CLOUD
 
   log "[PATCH] Creating Cloud-Init ISO: ${seed_iso}"
-  run_cmd "cloud-localds ${seed_iso} ${user_data} ${meta_data}"
+  run_cmd "cloud-localds ${seed_iso} ${user_data} ${meta_data}" || return $?
 
   # 5. Generate UEFI XML (reflects PDF content + Bridge + Raw Disk + Cloud-Init ISO)
   local tmp_xml="/tmp/${vm_name}_uefi.xml"
@@ -1244,7 +1866,7 @@ CLOUD
 EOF
 
   log "[PATCH] Defining and applying UEFI XML"
-  run_cmd "virsh define ${tmp_xml}"
+  run_cmd "virsh define ${tmp_xml}" || return $?
 }
 
 
@@ -1310,18 +1932,6 @@ HOST_NIC_EFFECTIVE="${HOST_NIC_EFFECTIVE}"
 EOF
 }
 
-get_step_index_by_id() {
-  local id="$1"
-  local i
-  for ((i=0; i<NUM_STEPS; i++)); do
-    if [[ "${STEP_IDS[$i]}" == "${id}" ]]; then
-      echo "$i"
-      return 0
-    fi
-  done
-  echo "-1"
-  return 1
-}
 
 get_next_step_index() {
   load_state
@@ -1369,14 +1979,14 @@ run_step() {
   read -r dialog_height dialog_width <<< "${dialog_dims}"
   local centered_msg
   centered_msg=$(center_message "${step_name}\n\nRun this step now?")
-  
+
   # Temporarily disable set -e to handle cancel gracefully
   set +e
   whiptail --title "XDR Installer - ${step_id}" \
            --yesno "${centered_msg}" "${dialog_height}" "${dialog_width}"
   local confirm_rc=$?
   set -e
-  
+
   if [[ ${confirm_rc} -ne 0 ]]; then
     # Treat cancel as normal flow (not an error)
     log "User canceled running STEP ${step_id}."
@@ -1439,7 +2049,7 @@ run_step() {
   esac
 
   # Check if step was canceled (return code 2) vs failed (return code 1)
-  if [[ "${rc}" -eq 2 ]]; then
+  if [[ "${rc}" -eq 2 || "${rc}" -eq 20 ]]; then
     # Step was canceled by user - don't save state, don't reboot
     log "===== STEP CANCELED: ${step_id} - ${step_name} ====="
     RUN_STEP_STATUS="CANCELED"
@@ -1523,20 +2133,6 @@ list_auto_ifaces() {
   done | sort -u
 }
 
-get_admin_state() {
-  local nic="$1"
-  local line
-  line="$(ip -o link show dev "${nic}" 2>/dev/null || true)"
-  if [[ -z "${line}" ]]; then
-    echo "UNKNOWN"
-    return 0
-  fi
-  if echo "${line}" | grep -q "UP"; then
-    echo "UP"
-  else
-    echo "DOWN"
-  fi
-}
 
 step01_write_admin_state_snapshot() {
   local state_file="$1"
@@ -2437,7 +3033,7 @@ step_01_hw_detect() {
                        "${nic_menu_items[@]}" \
                        3>&1 1>&2 2>&3) || {
       log "User canceled mgt NIC selection."
-      return 1
+      return 2
     }
     log "Selected mgt NIC: ${mgt_nic}"
     MGT_NIC="${mgt_nic}"
@@ -2465,7 +3061,7 @@ step_01_hw_detect() {
                        "${nic_menu_items[@]}" \
                        3>&1 1>&2 2>&3) || {
       log "User canceled mgt active NIC selection."
-      return 1
+      return 2
     }
     msg_b="Choose the backup management NIC (mgtbak).\nFailover slave for the mgt bond.\nMust differ from active: ${mgt_nic_active}\nCurrent: ${MGT_PASSIVE_NIC:-<none>}\n"
     centered_b=$(center_menu_message "${msg_b}" "${menu_height}")
@@ -2475,7 +3071,7 @@ step_01_hw_detect() {
                        "${nic_menu_items[@]}" \
                        3>&1 1>&2 2>&3) || {
       log "User canceled mgt passive NIC selection."
-      return 1
+      return 2
     }
     if [[ "${mgt_nic_active}" == "${mgt_nic_passive}" ]]; then
       whiptail_msgbox "Error" "Active and passive management NICs must be different.\n\n- active : ${mgt_nic_active}\n- passive: ${mgt_nic_passive}" 12 80
@@ -2521,7 +3117,7 @@ step_01_hw_detect() {
                       "${nic_menu_items[@]}" \
                       3>&1 1>&2 2>&3) || {
     log "User canceled HOST_NIC selection."
-    return 1
+    return 2
   }
 
   # Prevent duplicates (same NIC as mgt/cltr0 is not allowed)
@@ -2570,7 +3166,7 @@ step_01_hw_detect() {
                       "${nic_menu_items[@]}" \
                       3>&1 1>&2 2>&3) || {
     log "User canceled cltr0 NIC selection."
-    return 1
+    return 2
   }
 
   if [[ "${cltr0_nic}" == "${host_nic}" ]]; then
@@ -2680,7 +3276,7 @@ step_01_hw_detect() {
                              "${disk_list[@]}" \
                              3>&1 1>&2 2>&3) || {
     log "User canceled disk selection."
-    return 1
+    return 2
   }
 
   # whiptail output is like "sdb" "sdc" → remove quotes
@@ -2848,7 +3444,7 @@ step_02_hwe_kernel() {
     local skip_rc=$?
     set -e
     
-    if [[ ${skip_rc} -ne 0 ]]; then
+    if [[ ${skip_rc} -eq 0 ]]; then
       log "User chose to skip STEP 02 entirely (HWE kernel already detected: ${hwe_status_detail})."
       save_state "02_hwe_kernel"
       return 0
@@ -2874,8 +3470,8 @@ step_02_hwe_kernel() {
   # 1) apt update / full-upgrade
   #######################################
   log "[STEP 02] Running apt update / full-upgrade"
-  run_cmd "sudo apt update"
-  run_cmd "sudo DEBIAN_FRONTEND=noninteractive apt full-upgrade -y"
+  run_cmd "sudo apt update" || return $?
+  run_cmd "sudo DEBIAN_FRONTEND=noninteractive apt full-upgrade -y" || return $?
 
   #######################################
   # 2) Install HWE kernel package
@@ -2884,7 +3480,7 @@ step_02_hwe_kernel() {
     log "[STEP 02] ${pkg_name} already installed → skipping install"
   else
     log "[STEP 02] Installing ${pkg_name}"
-    run_cmd "sudo DEBIAN_FRONTEND=noninteractive apt install -y ${pkg_name}"
+    run_cmd "sudo DEBIAN_FRONTEND=noninteractive apt install -y ${pkg_name}" || return $?
   fi
 
   #######################################
@@ -3538,7 +4134,7 @@ EOF
     chmod 644 "${udev_lib_file}" || true
     run_cmd "sudo udevadm control --reload-rules || true"
     log "[STEP 03] Updating initramfs to apply udev rename on reboot"
-    run_cmd "sudo update-initramfs -u -k all"
+    run_cmd "sudo update-initramfs -u -k all" || return $?
 
     if command -v lsinitramfs >/dev/null 2>&1; then
       log "[STEP 03] Checking initramfs for ${udev_lib_file}"
@@ -3907,16 +4503,16 @@ EOF
   dpkg -s net-tools >/dev/null 2>&1 || missing_pkgs+=("net-tools")
   if [[ ${#missing_pkgs[@]} -gt 0 ]]; then
     log "[STEP 03] Missing packages: ${missing_pkgs[*]} (apt update required)"
-    run_cmd "sudo apt update"
-    run_cmd "sudo apt install -y ${missing_pkgs[*]}"
+    run_cmd "sudo apt update" || return $?
+    run_cmd "sudo apt install -y ${missing_pkgs[*]}" || return $?
   else
     log "[STEP 03] Packages already installed (skip apt update/install)"
   fi
 
   if compgen -G "/etc/netplan/*.yaml" > /dev/null; then
     log "[STEP 03] Moving netplan config files to /etc/netplan/disabled"
-    run_cmd "sudo mkdir -p /etc/netplan/disabled"
-    run_cmd "sudo mv /etc/netplan/*.yaml /etc/netplan/disabled/"
+    run_cmd "sudo mkdir -p /etc/netplan/disabled" || return $?
+    run_cmd "sudo mv /etc/netplan/*.yaml /etc/netplan/disabled/" || return $?
   else
     log "No netplan yaml files to move (may already be relocated)."
   fi
@@ -4172,7 +4768,7 @@ step_04_kvm_libvirt() {
                  --yesno "${centered_msg}" "${dialog_height}" "${dialog_width}"
   then
     log "User canceled STEP 04 execution."
-    return 0
+    return 2
   fi
 
   #######################################
@@ -4180,17 +4776,17 @@ step_04_kvm_libvirt() {
   #######################################
   log "[STEP 04] Installing KVM and required packages (per docs)"
 
-  run_cmd "sudo apt-get update"
+  run_cmd "sudo apt-get update" || return $?
   run_cmd "sudo apt-get install -y qemu-kvm libvirt-daemon-system libvirt-clients virtinst \
-qemu-utils virt-viewer genisoimage net-tools cpu-checker ipset make gcc ipcalc-ng bridge-utils"
+qemu-utils virt-viewer genisoimage net-tools cpu-checker ipset make gcc ipcalc-ng bridge-utils" || return $?
 
   #######################################
   # 2) libvirtd / virtlogd enable --now
   #######################################
   log "[STEP 04] libvirtd / virtlogd enable --now"
 
-  run_cmd "sudo systemctl enable --now libvirtd"
-  run_cmd "sudo systemctl enable --now virtlogd"
+  run_cmd "sudo systemctl enable --now libvirtd" || return $?
+  run_cmd "sudo systemctl enable --now virtlogd" || return $?
 
   # Wait for services to become active (with retry logic, considering socket-activation)
   if [[ "${DRY_RUN}" -eq 0 ]]; then
@@ -4285,8 +4881,8 @@ EOF
     log "[STEP 04] Run virsh net-destroy/undefine/define/autostart/start default"
     run_cmd "virsh net-destroy default || true"
     run_cmd "virsh net-undefine default || true"
-    run_cmd "virsh net-define ${new_xml}"
-    run_cmd "virsh net-autostart default"
+    run_cmd "virsh net-define ${new_xml}" || return $?
+    run_cmd "virsh net-autostart default" || return $?
     run_cmd "virsh net-start default || true"
 
     # Wait for default network settings to apply (polling)
@@ -4584,7 +5180,7 @@ step_05_kernel_tuning() {
 
     # Run update-grub
     log "[STEP 05] Running update-grub"
-    run_cmd "sudo update-grub"
+    run_cmd "sudo update-grub" || return $?
   else
     log "[WARN] ${grub_file} not found. Skipping GRUB/IOMMU configuration."
   fi
@@ -4661,10 +5257,10 @@ EOF
 
   # Apply / verify sysctl
   log "[STEP 05] Apply kernel parameters via sysctl -p"
-  run_cmd "sudo sysctl -p ${SYSCTL_FILE}"
+  run_cmd "sudo sysctl -p ${SYSCTL_FILE}" || return $?
   log "[STEP 05] Check net.ipv4.ip_forward state"
   run_cmd "grep net.ipv4.ip_forward /etc/sysctl.conf || echo '#net.ipv4.ip_forward=1 (commented)'"
-  run_cmd "sysctl net.ipv4.ip_forward"
+  run_cmd "sysctl net.ipv4.ip_forward" || return $?
 
   #######################################
   # 2) Disable KSM ( /etc/default/qemu-kvm )
@@ -4720,7 +5316,7 @@ EOF
     log "[STEP 05] Restarting qemu-kvm to apply KSM setting."
 
     # Use run_cmd to honor DRY_RUN
-    run_cmd "sudo systemctl restart qemu-kvm"
+    run_cmd "sudo systemctl restart qemu-kvm" || return $?
 
     # Check KSM state after restart
     if [[ -f /sys/kernel/mm/ksm/run ]]; then
@@ -4764,7 +5360,7 @@ EOF
     log "[STEP 05] Running swapoff -a and commenting /swap.img in /etc/fstab"
 
     # 3-1) swapoff -a
-    run_cmd "sudo swapoff -a"
+    run_cmd "sudo swapoff -a" || return $?
 
     # 3-2) Comment /swap.img entry in /etc/fstab
     local FSTAB_FILE="/etc/fstab"
@@ -4814,8 +5410,8 @@ EOF
 
       # Per docs: dd if=/dev/zero of=/swap.img bs=1M count=8192 status=progress
       #            truncate -s 0 /swap.img
-      run_cmd "sudo dd if=/dev/zero of=/swap.img bs=1M count=8192 status=progress"
-      run_cmd "sudo truncate -s 0 /swap.img"
+      run_cmd "sudo dd if=/dev/zero of=/swap.img bs=1M count=8192 status=progress" || return $?
+      run_cmd "sudo truncate -s 0 /swap.img" || return $?
     fi
   fi
 
@@ -4920,8 +5516,8 @@ step_06_ntpsec() {
     log "[DRY-RUN] Would build and install iavf driver"
   else
     echo "=== Installing packages needed to build iavf driver (apt-get) ==="
-    run_cmd "sudo apt-get update -y"
-    run_cmd "sudo apt-get install -y build-essential linux-headers-$(uname -r) curl"
+    run_cmd "sudo apt-get update -y" || return $?
+    run_cmd "sudo apt-get install -y build-essential linux-headers-$(uname -r) curl" || return $?
 
     echo
     echo "=== Downloading iavf driver archive (curl progress below) ==="
@@ -5024,8 +5620,8 @@ step_06_ntpsec() {
   #######################################
   log "[STEP 06] Installing NTPsec package"
 
-  run_cmd "sudo apt-get update"
-  run_cmd "sudo apt-get install -y ntpsec"
+  run_cmd "sudo apt-get update" || return $?
+  run_cmd "sudo apt-get install -y ntpsec" || return $?
 
   #######################################
   # 2) Back up /etc/ntpsec/ntp.conf
@@ -5122,7 +5718,7 @@ EOF
   #######################################
   log "[STEP 06] Restart NTPsec and check status"
 
-  run_cmd "sudo systemctl restart ntpsec"
+  run_cmd "sudo systemctl restart ntpsec" || return $?
   run_cmd "systemctl status ntpsec --no-pager || true"
   run_cmd "ntpq -p || true"
 
@@ -5241,6 +5837,12 @@ step_07_lvm_storage() {
   if [[ -z "${DATA_SSD_LIST}" ]]; then
     whiptail_msgbox "STEP 07 - data disks not set" "DATA_SSD_LIST is empty.\n\nSelect data disks in STEP 01 first." 12 70
     log "DATA_SSD_LIST empty; cannot proceed with STEP 07."
+    return 1
+  fi
+
+  # Reject mounted, removable, stale, or partially selected multi-PV VGs.
+  if ! installer_verify_wipe_scope "${DATA_SSD_LIST}"; then
+    whiptail_msgbox "STEP 07 - Unsafe disk selection" "Storage safety validation failed. Check mounts, PV/VG membership and disk selection before continuing." 15 85
     return 1
   fi
 
@@ -5521,8 +6123,8 @@ step_07_lvm_storage() {
 
   local d
   for d in ${DATA_SSD_LIST}; do
-    run_cmd "sudo parted -s /dev/${d} mklabel gpt"
-    run_cmd "sudo parted -s /dev/${d} mkpart primary ext4 1MiB 100%"
+    run_cmd "sudo parted -s /dev/${d} mklabel gpt" || return $?
+    run_cmd "sudo parted -s /dev/${d} mkpart primary ext4 1MiB 100%" || return $?
   done
 
   # Ensure kernel/udev sees new partitions before pvcreate
@@ -5552,13 +6154,13 @@ step_07_lvm_storage() {
   done
 
   # pvcreate
-  run_cmd "sudo pvcreate${pv_list}"
+  run_cmd "sudo pvcreate${pv_list}" || return $?
 
   # vgcreate vg_dl
-  run_cmd "sudo vgcreate ${ES_VG}${pv_list}"
+  run_cmd "sudo vgcreate ${ES_VG}${pv_list}" || return $?
 
   # lvcreate --extents 100%FREE --stripes <N> --name lv_dl vg_dl
-  run_cmd "sudo lvcreate --extents 100%FREE --stripes ${stripe_count} --name ${ES_LV} ${ES_VG}"
+  run_cmd "sudo lvcreate --extents 100%FREE --stripes ${stripe_count} --name ${ES_LV} ${ES_VG}" || return $?
 
   #######################################
   # 3) Create DL / DA Root LV (ubuntu-vg)
@@ -5651,9 +6253,9 @@ step_07_lvm_storage() {
       local before_parts after_parts new_os_pv_partition
       before_parts=$(lsblk -ln -o NAME "${os_disk}" 2>/dev/null | awk 'NR>1 {print "/dev/"$1}' | sort -u)
 
-      run_cmd "sudo parted -s ${os_disk} -- mkpart primary ${free_start_mib}MiB ${new_part_end_mib}MiB"
-      run_cmd "sudo partprobe ${os_disk}"
-      run_cmd "sudo udevadm settle"
+      run_cmd "sudo parted -s ${os_disk} -- mkpart primary ${free_start_mib}MiB ${new_part_end_mib}MiB" || return $?
+      run_cmd "sudo partprobe ${os_disk}" || return $?
+      run_cmd "sudo udevadm settle" || return $?
 
       if [[ "${DRY_RUN}" -eq 1 ]]; then
         new_os_pv_partition="${os_disk}<new-partition>"
@@ -5675,8 +6277,8 @@ step_07_lvm_storage() {
       fi
 
       log "[STEP 07] New OS-disk partition detected: ${new_os_pv_partition}"
-      run_cmd "sudo pvcreate ${new_os_pv_partition}"
-      run_cmd "sudo vgextend ${UBUNTU_VG} ${new_os_pv_partition}"
+      run_cmd "sudo pvcreate ${new_os_pv_partition}" || return $?
+      run_cmd "sudo vgextend ${UBUNTU_VG} ${new_os_pv_partition}" || return $?
 
       vg_free_mib=$(sudo vgs --noheadings --units m --nosuffix -o vg_free "${UBUNTU_VG}" 2>/dev/null \
         | awk 'NF {print int($1); exit}')
@@ -5693,13 +6295,13 @@ step_07_lvm_storage() {
   if lvs "${UBUNTU_VG}/${DL_ROOT_LV}" >/dev/null 2>&1; then
     log "LV ${UBUNTU_VG}/${DL_ROOT_LV} already exists → skip create"
   else
-    run_cmd "sudo lvcreate -L 545G -n ${DL_ROOT_LV} ${UBUNTU_VG}"
+    run_cmd "sudo lvcreate -L 545G -n ${DL_ROOT_LV} ${UBUNTU_VG}" || return $?
   fi
 
   if lvs "${UBUNTU_VG}/${DA_ROOT_LV}" >/dev/null 2>&1; then
     log "LV ${UBUNTU_VG}/${DA_ROOT_LV} already exists → skip create"
   else
-    run_cmd "sudo lvcreate -L 545G -n ${DA_ROOT_LV} ${UBUNTU_VG}"
+    run_cmd "sudo lvcreate -L 545G -n ${DA_ROOT_LV} ${UBUNTU_VG}" || return $?
   fi
 
   #######################################
@@ -5712,19 +6314,19 @@ step_07_lvm_storage() {
   local DEV_ES_DATA="/dev/${ES_VG}/${ES_LV}"
 
   if ! blkid "${DEV_DL_ROOT}" >/dev/null 2>&1; then
-    run_cmd "sudo mkfs.ext4 -F ${DEV_DL_ROOT}"
+    run_cmd "sudo mkfs.ext4 -F ${DEV_DL_ROOT}" || return $?
   else
     log "Filesystem already exists: ${DEV_DL_ROOT} → skip mkfs"
   fi
 
   if ! blkid "${DEV_DA_ROOT}" >/dev/null 2>&1; then
-    run_cmd "sudo mkfs.ext4 -F ${DEV_DA_ROOT}"
+    run_cmd "sudo mkfs.ext4 -F ${DEV_DA_ROOT}" || return $?
   else
     log "Filesystem already exists: ${DEV_DA_ROOT} → skip mkfs"
   fi
 
   if ! blkid "${DEV_ES_DATA}" >/dev/null 2>&1; then
-    run_cmd "sudo mkfs.ext4 -F ${DEV_ES_DATA}"
+    run_cmd "sudo mkfs.ext4 -F ${DEV_ES_DATA}" || return $?
   else
     log "Filesystem already exists: ${DEV_ES_DATA} → skip mkfs"
   fi
@@ -5755,8 +6357,8 @@ step_07_lvm_storage() {
   #######################################
   log "[STEP 07] Run mount -a and verify mount state"
 
-  run_cmd "sudo systemctl daemon-reload"
-  run_cmd "sudo mount -a"
+  run_cmd "sudo systemctl daemon-reload" || return $?
+  run_cmd "sudo mount -a" || return $?
 
   #######################################
   # 8) Change ownership of /stellar (doc: chown -R stellar:stellar /stellar)
@@ -5926,7 +6528,7 @@ step_08_libvirt_hooks() {
   # 1) Create /etc/libvirt/hooks directory
   #######################################
   log "[STEP 08] Create /etc/libvirt/hooks directory if missing"
-  run_cmd "sudo mkdir -p /etc/libvirt/hooks"
+  run_cmd "sudo mkdir -p /etc/libvirt/hooks" || return $?
 
   #######################################
   # 2) Create /etc/libvirt/hooks/network (per docs)
@@ -5938,7 +6540,7 @@ step_08_libvirt_hooks() {
 
   if [[ -f "${HOOK_NET}" ]]; then
     log "[STEP 08] Backing up existing ${HOOK_NET}"
-    run_cmd "sudo cp -a ${HOOK_NET} ${HOOK_NET_BAK}"
+    run_cmd "sudo cp -a ${HOOK_NET} ${HOOK_NET_BAK}" || return $?
     log "Backed up existing ${HOOK_NET} to ${HOOK_NET_BAK}."
   fi
 
@@ -5974,7 +6576,7 @@ EOF
     printf "%s\n" "${net_hook_content}" | run_cmd "sudo tee ${HOOK_NET} >/dev/null"
   fi
 
-  run_cmd "sudo chmod +x ${HOOK_NET}"
+  run_cmd "sudo chmod +x ${HOOK_NET}" || return $?
 
   #######################################
   # 3) Create /etc/libvirt/hooks/qemu (full version)
@@ -5986,7 +6588,7 @@ EOF
 
   if [[ -f "${HOOK_QEMU}" ]]; then
     log "[STEP 08] Backing up existing ${HOOK_QEMU}"
-    run_cmd "sudo cp -a ${HOOK_QEMU} ${HOOK_QEMU_BAK}"
+    run_cmd "sudo cp -a ${HOOK_QEMU} ${HOOK_QEMU_BAK}" || return $?
     log "Backed up existing ${HOOK_QEMU} to ${HOOK_QEMU_BAK}."
   fi
 
@@ -6178,7 +6780,7 @@ EOF
     printf "%s\n" "${qemu_hook_content}" | run_cmd "sudo tee ${HOOK_QEMU} >/dev/null"
   fi
 
-  run_cmd "sudo chmod +x ${HOOK_QEMU}"
+  run_cmd "sudo chmod +x ${HOOK_QEMU}" || return $?
 
 
   ########################################
@@ -6213,7 +6815,7 @@ exit 1
 EOF
 )
     printf "%s\n" "${last_known_good_pid_content}" | run_cmd "sudo tee /usr/bin/last_known_good_pid >/dev/null"
-    run_cmd "sudo chmod +x /usr/bin/last_known_good_pid"
+    run_cmd "sudo chmod +x /usr/bin/last_known_good_pid" || return $?
   fi
 
 
@@ -6254,7 +6856,7 @@ exit 0
 EOF
 )
     printf "%s\n" "${check_vm_state_content}" | run_cmd "sudo tee /usr/bin/check_vm_state >/dev/null"
-    run_cmd "sudo chmod +x /usr/bin/check_vm_state"
+    run_cmd "sudo chmod +x /usr/bin/check_vm_state" || return $?
   fi
 
 
@@ -6287,7 +6889,7 @@ EOF
     fi
 
     # Apply updated crontab
-    run_cmd "sudo crontab ${tmp_cron}"
+    run_cmd "sudo crontab ${tmp_cron}" || return $?
     rm -f "${tmp_cron}"
 
     if [[ "${added_flag}" = "1" ]]; then
@@ -6790,18 +7392,18 @@ step_09_dp_download_v621() {
     #######################################
     local da_img_dir="/stellar/da/images"
 
-    run_cmd "sudo mkdir -p ${da_img_dir}"
+    run_cmd "sudo mkdir -p ${da_img_dir}" || return $?
 
     # Copy image using the version-appropriate filename.
     if [[ -f "${dl_img_dir}/${local_qcow2}" ]]; then
-      run_cmd "sudo cp ${dl_img_dir}/${local_qcow2} ${da_img_dir}/"
+      run_cmd "sudo cp ${dl_img_dir}/${local_qcow2} ${da_img_dir}/" || return $?
     else
       log "[WARN] ${local_qcow2} missing; skipping DA image copy."
     fi
 
     # Copy script
     if [[ -f "${dl_img_dir}/${dp_script}" ]]; then
-      run_cmd "sudo cp ${dl_img_dir}/${dp_script} ${da_img_dir}/"
+      run_cmd "sudo cp ${dl_img_dir}/${dp_script} ${da_img_dir}/" || return $?
     else
       log "[WARN] ${dp_script} missing; skipping DA script copy."
     fi
@@ -6903,7 +7505,7 @@ step_10_dl_master_deploy_v621() {
   if [[ -n "${_STEP10_VER}" ]] && version_ge "${_STEP10_VER}" "6.3.0" && version_lt "${_STEP10_VER}" "6.5.0"; then
     if ! show_v63_deployment_warning_and_confirm "10" "DL"; then
       echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 10] User canceled. Skipping DL-master deploy."
-      return 0
+      return 2
     fi
   fi
 
@@ -6929,10 +7531,6 @@ step_10_dl_master_deploy_v621() {
   local DL_VCPUS="${DL_VCPUS:-42}"
   local DL_MEMORY_GB="${DL_MEMORY_GB:-136}"       # GB
   local DL_DISK_GB="${DL_DISK_GB:-500}"           # GB
-  if ! installer_vm_budget_check "DL + DA" "${DL_VCPUS}" "${DL_MEMORY_GB}" "${DA_VCPUS:-46}" "${DA_MEMORY_GB:-80}"; then
-    whiptail_msgbox "STEP 10 - Insufficient host resources" "Combined DL and DA vCPU/RAM allocation exceeds available host capacity. Adjust VM settings before deployment." 14 80
-    return 1
-  fi
 
   local DL_INSTALL_DIR="${DL_INSTALL_DIR:-/stellar/dl}"
   local DL_BRIDGE="${DL_BRIDGE:-virbr0}"
@@ -6947,20 +7545,6 @@ step_10_dl_master_deploy_v621() {
   ############################################################
   # Cleanup existing DL cluster VMs (dl-*)
   ############################################################
-  local -a cluster_vms
-  mapfile -t cluster_vms < <(list_dl_domains)
-  if [[ ${#cluster_vms[@]} -gt 0 ]]; then
-    local vm_list_str
-    vm_list_str=$(printf '%s\n' "${cluster_vms[@]}")
-    if ! confirm_destroy_vm_batch "STEP 10 - DL deploy" "${vm_list_str}" "DL"; then
-      echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 10] Redeploy canceled by user. Skipping."
-      return 0
-    fi
-    local vm
-    for vm in "${cluster_vms[@]}"; do
-      cleanup_dl_da_vm_and_images "${vm}" "${DL_INSTALL_DIR}" "${DA_INSTALL_DIR}" "${_DRY_RUN}"
-    done
-  fi
 
   # DP_VERSION check
   local _DP_VERSION="${DP_VERSION:-}"
@@ -7065,27 +7649,10 @@ step_10_dl_master_deploy_v621() {
   fi
 
   # Check existing VM
-  if virsh dominfo "${DL_HOSTNAME}" >/dev/null 2>&1; then
-    if ! confirm_destroy_vm "${DL_HOSTNAME}" "STEP 10 - DL deploy"; then
-      echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 10] Existing VM detected, user kept it. Skipping."
-      return 0
-    fi
-
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 10] Destroying and undefining existing ${DL_HOSTNAME}..."
-
-    if [[ "${_DRY_RUN}" -eq 1 ]]; then
-      echo "[DRY_RUN] virsh destroy '${DL_HOSTNAME}' || true"
-      echo "[DRY_RUN] virsh undefine '${DL_HOSTNAME}' --nvram || virsh undefine '${DL_HOSTNAME}' || true"
-    else
-      virsh destroy "${DL_HOSTNAME}" >/dev/null 2>&1 || true
-      virsh undefine "${DL_HOSTNAME}" --nvram >/dev/null 2>&1 || virsh undefine "${DL_HOSTNAME}" >/dev/null 2>&1 || true
-    fi
-  fi
 
   # DL memory input
   local _DL_MEM_INPUT
-  _DL_MEM_INPUT="$(whiptail_inputbox "STEP 10 - DL memory" "Enter memory (GB) for DL-master VM.\n\nCurrent default: ${DL_MEMORY_GB} GB" "${DL_MEMORY_GB}" 12 70)"
-
+  _DL_MEM_INPUT="$(whiptail_inputbox "STEP 10 - DL memory" "Enter memory (GB) for DL-master VM.\n\nCurrent default: ${DL_MEMORY_GB} GB" "${DL_MEMORY_GB}" 12 70)" || return 2
   if [[ $? -eq 0 ]] && [[ -n "${_DL_MEM_INPUT}" ]]; then
     if [[ "${_DL_MEM_INPUT}" =~ ^[0-9]+$ ]] && [[ "${_DL_MEM_INPUT}" -gt 0 ]]; then
       DL_MEMORY_GB="${_DL_MEM_INPUT}"
@@ -7097,6 +7664,10 @@ step_10_dl_master_deploy_v621() {
 
   if type save_config >/dev/null 2>&1; then
     save_config
+  fi
+  if ! installer_vm_budget_check "DL + DA" "${DL_VCPUS}" "${DL_MEMORY_GB}" "${DA_VCPUS:-46}" "${DA_MEMORY_GB:-80}"; then
+    whiptail_msgbox "Insufficient host resources" "The combined DL and DA allocation exceeds the host CPU or memory budget. Adjust the VM settings before deployment." 14 80
+    return 1
   fi
 
   local DL_MEMORY_MB=$(( DL_MEMORY_GB * 1024 ))
@@ -7152,6 +7723,38 @@ Run ${DP_DEPLOY_SCRIPT} with these settings?"
   if [[ ${confirm_rc} -ne 0 ]]; then
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 10] User canceled DL-master deploy."
     return 2  # Return 2 to indicate cancellation
+  fi
+
+  # Existing domain cleanup starts only after artifact, resource, and final user confirmation.
+  local -a cluster_vms
+  mapfile -t cluster_vms < <(list_dl_domains)
+  if [[ ${#cluster_vms[@]} -gt 0 ]]; then
+    local vm_list_str
+    vm_list_str=$(printf '%s\n' "${cluster_vms[@]}")
+    if ! confirm_destroy_vm_batch "STEP 10 - DL deploy" "${vm_list_str}" "DL"; then
+      echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 10] Redeploy canceled by user. Skipping."
+      return 2
+    fi
+    local vm
+    for vm in "${cluster_vms[@]}"; do
+      cleanup_dl_da_vm_and_images "${vm}" "${DL_INSTALL_DIR}" "${DA_INSTALL_DIR}" "${_DRY_RUN}"
+    done
+  fi
+  if virsh dominfo "${DL_HOSTNAME}" >/dev/null 2>&1; then
+    if ! confirm_destroy_vm "${DL_HOSTNAME}" "STEP 10 - DL deploy"; then
+      echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 10] Existing VM detected, user kept it. Skipping."
+      return 2
+    fi
+
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 10] Destroying and undefining existing ${DL_HOSTNAME}..."
+
+    if [[ "${_DRY_RUN}" -eq 1 ]]; then
+      echo "[DRY_RUN] virsh destroy '${DL_HOSTNAME}' || true"
+      echo "[DRY_RUN] virsh undefine '${DL_HOSTNAME}' --nvram || virsh undefine '${DL_HOSTNAME}' || true"
+    else
+      virsh destroy "${DL_HOSTNAME}" >/dev/null 2>&1 || true
+      virsh undefine "${DL_HOSTNAME}" --nvram >/dev/null 2>&1 || virsh undefine "${DL_HOSTNAME}" >/dev/null 2>&1 || true
+    fi
   fi
 
   echo
@@ -7245,7 +7848,7 @@ step_11_da_master_deploy_v621() {
   if [[ -n "${_STEP11_VER}" ]] && version_ge "${_STEP11_VER}" "6.3.0" && version_lt "${_STEP11_VER}" "6.5.0"; then
     if ! show_v63_deployment_warning_and_confirm "11" "DA"; then
       echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 11] User canceled. Skipping DA-master deploy."
-      return 0
+      return 2
     fi
   fi
 
@@ -7268,10 +7871,6 @@ step_11_da_master_deploy_v621() {
   local DA_VCPUS="${DA_VCPUS:-46}"
   local DA_MEMORY_GB="${DA_MEMORY_GB:-80}"       # GB
   local DA_DISK_GB="${DA_DISK_GB:-500}"           # GB
-  if ! installer_vm_budget_check "DL + DA" "${DA_VCPUS}" "${DA_MEMORY_GB}" "${DL_VCPUS:-42}" "${DL_MEMORY_GB:-136}"; then
-    whiptail_msgbox "STEP 11 - Insufficient host resources" "Combined DL and DA vCPU/RAM allocation exceeds available host capacity. Adjust VM settings before deployment." 14 80
-    return 1
-  fi
 
   local DA_INSTALL_DIR="${DA_INSTALL_DIR:-/stellar/da}"
   local DA_BRIDGE="${DA_BRIDGE:-virbr0}"
@@ -7286,20 +7885,6 @@ step_11_da_master_deploy_v621() {
   ############################################################
   # Cleanup existing DA cluster VMs (da-*)
   ############################################################
-  local -a cluster_vms
-  mapfile -t cluster_vms < <(list_da_domains)
-  if [[ ${#cluster_vms[@]} -gt 0 ]]; then
-    local vm_list_str
-    vm_list_str=$(printf '%s\n' "${cluster_vms[@]}")
-    if ! confirm_destroy_vm_batch "STEP 11 - DA Deployment" "${vm_list_str}" "DA"; then
-      echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 11] Redeploy canceled by user. Skipping."
-      return 0
-    fi
-    local vm
-    for vm in "${cluster_vms[@]}"; do
-      cleanup_dl_da_vm_and_images "${vm}" "${DL_INSTALL_DIR}" "${DA_INSTALL_DIR}" "${_DRY_RUN}"
-    done
-  fi
 
   # DP_VERSION check
   local _DP_VERSION="${DP_VERSION:-}"
@@ -7395,27 +7980,10 @@ step_11_da_master_deploy_v621() {
   fi
 
   # Check existing VM
-  if virsh dominfo "${DA_HOSTNAME}" >/dev/null 2>&1; then
-    if ! confirm_destroy_vm "${DA_HOSTNAME}" "STEP 11 - DA Deployment"; then
-      echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 11] Existing VM detected, user chose to keep it. Skipping."
-      return 0
-    fi
-
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 11] Destroying and undefining existing ${DA_HOSTNAME}..."
-
-    if [[ "${_DRY_RUN}" -eq 1 ]]; then
-      echo "[DRY_RUN] virsh destroy '${DA_HOSTNAME}' || true"
-      echo "[DRY_RUN] virsh undefine '${DA_HOSTNAME}' --nvram || virsh undefine '${DA_HOSTNAME}' || true"
-    else
-      virsh destroy "${DA_HOSTNAME}" >/dev/null 2>&1 || true
-      virsh undefine "${DA_HOSTNAME}" --nvram >/dev/null 2>&1 || virsh undefine "${DA_HOSTNAME}" >/dev/null 2>&1 || true
-    fi
-  fi
 
   # DA memory input
   local _DA_MEM_INPUT
-  _DA_MEM_INPUT="$(whiptail_inputbox "STEP 11 - DA Memory Configuration" "Enter memory (GB) for DA-master VM.\n\nCurrent default: ${DA_MEMORY_GB} GB" "${DA_MEMORY_GB}" 12 70)"
-
+  _DA_MEM_INPUT="$(whiptail_inputbox "STEP 11 - DA Memory Configuration" "Enter memory (GB) for DA-master VM.\n\nCurrent default: ${DA_MEMORY_GB} GB" "${DA_MEMORY_GB}" 12 70)" || return 2
   if [[ $? -eq 0 ]] && [[ -n "${_DA_MEM_INPUT}" ]]; then
     if [[ "${_DA_MEM_INPUT}" =~ ^[0-9]+$ ]] && [[ "${_DA_MEM_INPUT}" -gt 0 ]]; then
       DA_MEMORY_GB="${_DA_MEM_INPUT}"
@@ -7429,6 +7997,10 @@ step_11_da_master_deploy_v621() {
   fi
 
   save_config_var "DA_MEMORY_GB" "${DA_MEMORY_GB}"
+  if ! installer_vm_budget_check "DL + DA" "${DA_VCPUS}" "${DA_MEMORY_GB}" "${DL_VCPUS:-42}" "${DL_MEMORY_GB:-136}"; then
+    whiptail_msgbox "Insufficient host resources" "The combined DL and DA allocation exceeds the host CPU or memory budget. Adjust the VM settings before deployment." 14 80
+    return 1
+  fi
 
   local DA_MEMORY_MB=$(( DA_MEMORY_GB * 1024 ))
 
@@ -7490,6 +8062,38 @@ Execute ${DP_DEPLOY_SCRIPT} with the above settings?"
   if [[ ${confirm_rc} -ne 0 ]]; then
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 11] User cancelled DA-master deploy."
     return 2  # Return 2 to indicate cancellation
+  fi
+
+  # Existing domain cleanup starts only after artifact, resource, and final user confirmation.
+  local -a cluster_vms
+  mapfile -t cluster_vms < <(list_da_domains)
+  if [[ ${#cluster_vms[@]} -gt 0 ]]; then
+    local vm_list_str
+    vm_list_str=$(printf '%s\n' "${cluster_vms[@]}")
+    if ! confirm_destroy_vm_batch "STEP 11 - DA Deployment" "${vm_list_str}" "DA"; then
+      echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 11] Redeploy canceled by user. Skipping."
+      return 2
+    fi
+    local vm
+    for vm in "${cluster_vms[@]}"; do
+      cleanup_dl_da_vm_and_images "${vm}" "${DL_INSTALL_DIR}" "${DA_INSTALL_DIR}" "${_DRY_RUN}"
+    done
+  fi
+  if virsh dominfo "${DA_HOSTNAME}" >/dev/null 2>&1; then
+    if ! confirm_destroy_vm "${DA_HOSTNAME}" "STEP 11 - DA Deployment"; then
+      echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 11] Existing VM detected, user chose to keep it. Skipping."
+      return 2
+    fi
+
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 11] Destroying and undefining existing ${DA_HOSTNAME}..."
+
+    if [[ "${_DRY_RUN}" -eq 1 ]]; then
+      echo "[DRY_RUN] virsh destroy '${DA_HOSTNAME}' || true"
+      echo "[DRY_RUN] virsh undefine '${DA_HOSTNAME}' --nvram || virsh undefine '${DA_HOSTNAME}' || true"
+    else
+      virsh destroy "${DA_HOSTNAME}" >/dev/null 2>&1 || true
+      virsh undefine "${DA_HOSTNAME}" --nvram >/dev/null 2>&1 || virsh undefine "${DA_HOSTNAME}" >/dev/null 2>&1 || true
+    fi
   fi
 
   echo
@@ -7654,7 +8258,7 @@ Do you want to continue?"
                 --yesno "${centered_msg}" "${dialog_height}" "${dialog_width}"
   then
     log "User canceled STEP 12 execution."
-    return 0
+    return 2
   fi
 
   ###########################################################################
@@ -8285,7 +8889,7 @@ Do you want to continue?"
                 --yesno "${centered_msg}" "${dialog_height}" "${dialog_width}"
   then
     log "User canceled STEP 12 execution."
-    return 0
+    return 2
   fi
 
   # =========================================================================
@@ -9430,25 +10034,25 @@ step_09_dp_download() {
         log "[DRY-RUN] sudo cp ${dl_img_dir}/${qcow2} ${da_img_dir}/ (if exists)"
         log "[DRY-RUN] sudo cp ${dl_img_dir}/${sha1} ${da_img_dir}/ (if exists)"
       else
-        run_cmd "sudo mkdir -p ${da_img_dir}"
+        run_cmd "sudo mkdir -p ${da_img_dir}" || return $?
 
         # Copy script
         if [[ -f "${dl_img_dir}/${dp_script}" ]]; then
-          run_cmd "sudo cp ${dl_img_dir}/${dp_script} ${da_img_dir}/"
+          run_cmd "sudo cp ${dl_img_dir}/${dp_script} ${da_img_dir}/" || return $?
         else
           log "[WARN] ${dl_img_dir}/${dp_script} missing; skip DA deploy script copy."
         fi
 
         # Copy qcow2
         if [[ -f "${dl_img_dir}/${qcow2}" ]]; then
-          run_cmd "sudo cp ${dl_img_dir}/${qcow2} ${da_img_dir}/"
+          run_cmd "sudo cp ${dl_img_dir}/${qcow2} ${da_img_dir}/" || return $?
         else
           log "[WARN] ${dl_img_dir}/${qcow2} missing; skip DA image copy."
         fi
 
         # Copy sha1
         if [[ -f "${dl_img_dir}/${sha1}" ]]; then
-          run_cmd "sudo cp ${dl_img_dir}/${sha1} ${da_img_dir}/"
+          run_cmd "sudo cp ${dl_img_dir}/${sha1} ${da_img_dir}/" || return $?
         else
           log "[WARN] ${dl_img_dir}/${sha1} missing; skip DA sha1 copy."
         fi
@@ -9580,7 +10184,7 @@ Do you want to continue to the typed confirmation step?"
 
     if [[ ${confirm_rc} -ne 0 ]]; then
       log "[${step_name}] ${vm_name} redeployment canceled at warning prompt."
-      return 1
+      return 2
     fi
 
     if ! typed_name=$(whiptail_inputbox \
@@ -9588,7 +10192,7 @@ Do you want to continue to the typed confirmation step?"
       "To permanently delete and redeploy this VM, type its exact name below.\n\nVM name: ${vm_name}\n\nThe comparison is case-sensitive. Leaving this blank or pressing Cancel aborts the operation." \
       "" 16 88); then
       log "[${step_name}] ${vm_name} redeployment canceled at VM-name confirmation."
-      return 1
+      return 2
     fi
   else
     echo
@@ -9600,7 +10204,7 @@ Do you want to continue to the typed confirmation step?"
     read -r -p "Continue to typed confirmation? (type 'yes') [default: no]: " answer
     if [[ "${answer}" != "yes" ]]; then
       log "[${step_name}] ${vm_name} redeployment canceled at warning prompt."
-      return 1
+      return 2
     fi
     read -r -p "Type the exact VM name '${vm_name}' to continue: " typed_name
   fi
@@ -9674,7 +10278,7 @@ Continue to typed confirmation?"
     if [[ ${had_errexit} -eq 1 ]]; then set -e; else set +e; fi
     if [[ ${confirm_rc} -ne 0 ]]; then
       log "[${step_name}] ${label} redeployment canceled at warning prompt."
-      return 1
+      return 2
     fi
   else
     echo
@@ -9686,7 +10290,7 @@ Continue to typed confirmation?"
     read -r -p "Continue to typed confirmation? (type 'yes') [default: no]: " answer
     if [[ "${answer}" != "yes" ]]; then
       log "[${step_name}] ${label} redeployment canceled at warning prompt."
-      return 1
+      return 2
     fi
   fi
 
@@ -9703,7 +10307,7 @@ Continue to typed confirmation?"
         "Type the exact VM name shown below to authorize its permanent deletion.\n\nVM name: ${vm_name}\n\nThe comparison is case-sensitive. Cancel or a mismatch aborts deletion of the entire batch." \
         "" 16 90); then
         log "[${step_name}] ${label} batch confirmation canceled while confirming ${vm_name}."
-        return 1
+        return 2
       fi
     else
       read -r -p "Type the exact VM name '${vm_name}' to continue: " typed_name
@@ -9851,10 +10455,6 @@ step_10_dl_master_deploy() {
     local DL_VCPUS="${DL_VCPUS:-42}"
     local DL_MEMORY_GB="${DL_MEMORY_GB:-136}"       # in GB
     local DL_DISK_GB="${DL_DISK_GB:-500}"           # in GB
-  if ! installer_vm_budget_check "DL + DA" "${DL_VCPUS}" "${DL_MEMORY_GB}" "${DA_VCPUS:-46}" "${DA_MEMORY_GB:-80}"; then
-    whiptail_msgbox "STEP 10 - Insufficient host resources" "Combined DL and DA vCPU/RAM allocation exceeds available host capacity. Adjust VM settings before deployment." 14 80
-    return 1
-  fi
 
     local DL_INSTALL_DIR="${DL_INSTALL_DIR:-/stellar/dl}"
     local DL_BRIDGE="${DL_BRIDGE:-virbr0}"
@@ -9896,20 +10496,6 @@ step_10_dl_master_deploy() {
     ############################################################
     # Cleanup existing DL cluster VMs (dl-*)
     ############################################################
-    local -a cluster_vms
-    mapfile -t cluster_vms < <(list_dl_domains)
-    if [[ ${#cluster_vms[@]} -gt 0 ]]; then
-        local vm_list_str
-        vm_list_str=$(printf '%s\n' "${cluster_vms[@]}")
-        if ! confirm_destroy_vm_batch "STEP 10 - DL deploy" "${vm_list_str}" "DL"; then
-            echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 10] Redeploy canceled by user. Skipping."
-            return 0
-        fi
-        local vm
-        for vm in "${cluster_vms[@]}"; do
-            cleanup_dl_da_vm_and_images "${vm}" "${DL_INSTALL_DIR}" "${DA_INSTALL_DIR}" "${_DRY_RUN}"
-        done
-    fi
 
     ############################################################
     # Safety: do not remove every directory under the DL image path.
@@ -10003,56 +10589,13 @@ step_10_dl_master_deploy() {
     fi
 
     # If dl-master already exists, warn and allow destroy/cleanup
-    if virsh dominfo "${DL_HOSTNAME}" >/dev/null 2>&1; then
-        # strong warning + confirmation
-        if ! confirm_destroy_vm "${DL_HOSTNAME}" "STEP 10 - DL deploy"; then
-            echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 10] Existing VM detected, user kept it. Skipping."
-            return 0
-        fi
-
-        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 10] Destroying and undefining existing ${DL_HOSTNAME}..."
-
-        # Directory containing actual RAW/LOG files (/stellar/dl/images/dl-master)
-        local DL_VM_DIR="${DL_IMAGE_DIR}/${DL_HOSTNAME}"
-
-        if [ "${_DRY_RUN}" -eq 1 ]; then
-            echo "[DRY_RUN] virsh destroy ${DL_HOSTNAME} || true"
-            echo "[DRY_RUN] virsh undefine ${DL_HOSTNAME} --nvram || virsh undefine ${DL_HOSTNAME} || true"
-
-            echo "[DRY_RUN] rm -f '${DL_VM_DIR}/${DL_HOSTNAME}.raw' || true"
-            echo "[DRY_RUN] rm -f '${DL_VM_DIR}/${DL_HOSTNAME}.log' || true"
-        else
-            # Shut down VM and remove definition
-            virsh destroy "${DL_HOSTNAME}" >/dev/null 2>&1 || true
-            virsh undefine "${DL_HOSTNAME}" --nvram >/dev/null 2>&1 || virsh undefine "${DL_HOSTNAME}" >/dev/null 2>&1 || true
-
-            # Delete disk images/logs (free up space)
-            if [ -d "${DL_VM_DIR}" ]; then
-                echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 10] Removing old DL-master image files in ${DL_VM_DIR} (raw/log and all contents)."
-                # Remove all files in the VM directory (raw, log, and any other files)
-                sudo rm -rf "${DL_VM_DIR}"/* 2>/dev/null || true
-                # Also try to remove the directory itself if empty
-                sudo rmdir "${DL_VM_DIR}" 2>/dev/null || true
-                log "[STEP 10] Old DL-master image directory ${DL_VM_DIR} cleaned up"
-            else
-                # Fallback: try to remove files directly if directory doesn't exist
-                local fallback_raw="${DL_IMAGE_DIR}/${DL_HOSTNAME}.raw"
-                local fallback_log="${DL_IMAGE_DIR}/${DL_HOSTNAME}.log"
-                if [ -f "${fallback_raw}" ] || [ -f "${fallback_log}" ]; then
-                    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 10] Removing old DL-master image files (fallback location)."
-                    sudo rm -f "${fallback_raw}" "${fallback_log}" 2>/dev/null || true
-                fi
-            fi
-        fi
-    fi
 
     ############################################################
     # Prompt for DL VM configuration (memory, vCPU, disk)
     ############################################################
     # 1) Memory
     local _DL_MEM_INPUT
-    _DL_MEM_INPUT="$(whiptail_inputbox "STEP 10 - DL memory" "Enter memory (GB) for DL-master VM.\n\nCurrent default: ${DL_MEMORY_GB} GB" "${DL_MEMORY_GB}" 12 70)"
-
+    _DL_MEM_INPUT="$(whiptail_inputbox "STEP 10 - DL memory" "Enter memory (GB) for DL-master VM.\n\nCurrent default: ${DL_MEMORY_GB} GB" "${DL_MEMORY_GB}" 12 70)" || return 2
     # If Cancel keep default; if OK validate and apply
     if [ $? -eq 0 ] && [ -n "${_DL_MEM_INPUT}" ]; then
         # basic numeric check
@@ -10065,8 +10608,7 @@ step_10_dl_master_deploy() {
 
     # 2) vCPU
     local _DL_VCPU_INPUT
-    _DL_VCPU_INPUT="$(whiptail_inputbox "STEP 10 - DL vCPU" "Enter number of vCPUs for DL-master VM.\n\nCurrent default: ${DL_VCPUS}" "${DL_VCPUS}" 12 70)"
-
+    _DL_VCPU_INPUT="$(whiptail_inputbox "STEP 10 - DL vCPU" "Enter number of vCPUs for DL-master VM.\n\nCurrent default: ${DL_VCPUS}" "${DL_VCPUS}" 12 70)" || return 2
     if [ $? -eq 0 ] && [ -n "${_DL_VCPU_INPUT}" ]; then
         if [[ "${_DL_VCPU_INPUT}" =~ ^[0-9]+$ ]] && [ "${_DL_VCPU_INPUT}" -gt 0 ]; then
             DL_VCPUS="${_DL_VCPU_INPUT}"
@@ -10077,8 +10619,7 @@ step_10_dl_master_deploy() {
 
     # 3) Disk size
     local _DL_DISK_INPUT
-    _DL_DISK_INPUT="$(whiptail_inputbox "STEP 10 - DL disk" "Enter disk size (GB) for DL-master VM.\n\nCurrent default: ${DL_DISK_GB} GB" "${DL_DISK_GB}" 12 70)"
-
+    _DL_DISK_INPUT="$(whiptail_inputbox "STEP 10 - DL disk" "Enter disk size (GB) for DL-master VM.\n\nCurrent default: ${DL_DISK_GB} GB" "${DL_DISK_GB}" 12 70)" || return 2
     if [ $? -eq 0 ] && [ -n "${_DL_DISK_INPUT}" ]; then
         if [[ "${_DL_DISK_INPUT}" =~ ^[0-9]+$ ]] && [ "${_DL_DISK_INPUT}" -gt 0 ]; then
             DL_DISK_GB="${_DL_DISK_INPUT}"
@@ -10093,6 +10634,10 @@ step_10_dl_master_deploy() {
     fi
 
     # Convert memory to MB
+  if ! installer_vm_budget_check "DL + DA" "${DL_VCPUS}" "${DL_MEMORY_GB}" "${DA_VCPUS:-46}" "${DA_MEMORY_GB:-80}"; then
+    whiptail_msgbox "Insufficient host resources" "The combined DL and DA allocation exceeds the host CPU or memory budget. Adjust the VM settings before deployment." 14 80
+    return 1
+  fi
     local DL_MEMORY_MB=$(( DL_MEMORY_GB * 1024 ))
 
     # Build command to run virt_deploy_uvp_centos.sh
@@ -10147,6 +10692,64 @@ Run virt_deploy_uvp_centos.sh with these settings?"
     if [[ ${confirm_rc} -ne 0 ]]; then
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 10] User canceled DL-master deploy."
         return 2  # Return 2 to indicate cancellation
+    fi
+
+  # Existing domain cleanup starts only after artifact, resource, and final user confirmation.
+    local -a cluster_vms
+    mapfile -t cluster_vms < <(list_dl_domains)
+    if [[ ${#cluster_vms[@]} -gt 0 ]]; then
+        local vm_list_str
+        vm_list_str=$(printf '%s\n' "${cluster_vms[@]}")
+        if ! confirm_destroy_vm_batch "STEP 10 - DL deploy" "${vm_list_str}" "DL"; then
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 10] Redeploy canceled by user. Skipping."
+            return 2
+        fi
+        local vm
+        for vm in "${cluster_vms[@]}"; do
+            cleanup_dl_da_vm_and_images "${vm}" "${DL_INSTALL_DIR}" "${DA_INSTALL_DIR}" "${_DRY_RUN}"
+        done
+    fi
+    if virsh dominfo "${DL_HOSTNAME}" >/dev/null 2>&1; then
+        # strong warning + confirmation
+        if ! confirm_destroy_vm "${DL_HOSTNAME}" "STEP 10 - DL deploy"; then
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 10] Existing VM detected, user kept it. Skipping."
+            return 2
+        fi
+
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 10] Destroying and undefining existing ${DL_HOSTNAME}..."
+
+        # Directory containing actual RAW/LOG files (/stellar/dl/images/dl-master)
+        local DL_VM_DIR="${DL_IMAGE_DIR}/${DL_HOSTNAME}"
+
+        if [ "${_DRY_RUN}" -eq 1 ]; then
+            echo "[DRY_RUN] virsh destroy ${DL_HOSTNAME} || true"
+            echo "[DRY_RUN] virsh undefine ${DL_HOSTNAME} --nvram || virsh undefine ${DL_HOSTNAME} || true"
+
+            echo "[DRY_RUN] rm -f '${DL_VM_DIR}/${DL_HOSTNAME}.raw' || true"
+            echo "[DRY_RUN] rm -f '${DL_VM_DIR}/${DL_HOSTNAME}.log' || true"
+        else
+            # Shut down VM and remove definition
+            virsh destroy "${DL_HOSTNAME}" >/dev/null 2>&1 || true
+            virsh undefine "${DL_HOSTNAME}" --nvram >/dev/null 2>&1 || virsh undefine "${DL_HOSTNAME}" >/dev/null 2>&1 || true
+
+            # Delete disk images/logs (free up space)
+            if [ -d "${DL_VM_DIR}" ]; then
+                echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 10] Removing old DL-master image files in ${DL_VM_DIR} (raw/log and all contents)."
+                # Remove all files in the VM directory (raw, log, and any other files)
+                sudo rm -rf "${DL_VM_DIR}"/* 2>/dev/null || true
+                # Also try to remove the directory itself if empty
+                sudo rmdir "${DL_VM_DIR}" 2>/dev/null || true
+                log "[STEP 10] Old DL-master image directory ${DL_VM_DIR} cleaned up"
+            else
+                # Fallback: try to remove files directly if directory doesn't exist
+                local fallback_raw="${DL_IMAGE_DIR}/${DL_HOSTNAME}.raw"
+                local fallback_log="${DL_IMAGE_DIR}/${DL_HOSTNAME}.log"
+                if [ -f "${fallback_raw}" ] || [ -f "${fallback_log}" ]; then
+                    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 10] Removing old DL-master image files (fallback location)."
+                    sudo rm -f "${fallback_raw}" "${fallback_log}" 2>/dev/null || true
+                fi
+            fi
+        fi
     fi
 
     echo
@@ -10269,10 +10872,6 @@ step_11_da_master_deploy() {
     local DA_VCPUS="${DA_VCPUS:-46}"
     local DA_MEMORY_GB="${DA_MEMORY_GB:-80}"       # in GB
     local DA_DISK_GB="${DA_DISK_GB:-500}"          # in GB
-  if ! installer_vm_budget_check "DL + DA" "${DA_VCPUS}" "${DA_MEMORY_GB}" "${DL_VCPUS:-42}" "${DL_MEMORY_GB:-136}"; then
-    whiptail_msgbox "STEP 11 - Insufficient host resources" "Combined DL and DA vCPU/RAM allocation exceeds available host capacity. Adjust VM settings before deployment." 14 80
-    return 1
-  fi
 
     local DA_INSTALL_DIR="${DA_INSTALL_DIR:-/stellar/da}"
     local DA_BRIDGE="${DA_BRIDGE:-virbr0}"
@@ -10282,20 +10881,6 @@ step_11_da_master_deploy() {
     ############################################################
     # Cleanup existing DA cluster VMs (da-*)
     ############################################################
-    local -a cluster_vms
-    mapfile -t cluster_vms < <(list_da_domains)
-    if [[ ${#cluster_vms[@]} -gt 0 ]]; then
-        local vm_list_str
-        vm_list_str=$(printf '%s\n' "${cluster_vms[@]}")
-        if ! confirm_destroy_vm_batch "STEP 11 - DA Deployment" "${vm_list_str}" "DA"; then
-            echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 11] Redeploy canceled by user. Skipping."
-            return 0
-        fi
-        local vm
-        for vm in "${cluster_vms[@]}"; do
-            cleanup_dl_da_vm_and_images "${vm}" "${DL_INSTALL_DIR}" "${DA_INSTALL_DIR}" "${_DRY_RUN}"
-        done
-    fi
 
     ############################################################
     # Safety: do not remove every directory under the DA image path.
@@ -10397,47 +10982,6 @@ step_11_da_master_deploy() {
     fi
 
     # If da-master VM already exists: destroy + undefine + delete image files
-    if virsh dominfo "${DA_HOSTNAME}" >/dev/null 2>&1; then
-        # Strong warning using common helper
-        if ! confirm_destroy_vm "${DA_HOSTNAME}" "STEP 11 - DA Deployment"; then
-            echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 11] Existing VM detected, user chose to keep it. Skipping."
-            return 0
-        fi
-
-        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 11] Destroying and undefining existing ${DA_HOSTNAME}..."
-
-        # DA VM disk path: based on /stellar/da/images/da-master/da-master.raw
-        local DA_VM_IMAGE_DIR="${DA_INSTALL_DIR}/images/${DA_HOSTNAME}"
-        local DA_VM_RAW="${DA_VM_IMAGE_DIR}/${DA_HOSTNAME}.raw"
-        local DA_VM_LOG="${DA_VM_IMAGE_DIR}/${DA_HOSTNAME}.log"
-
-        if [ "${_DRY_RUN}" -eq 1 ]; then
-            echo "[DRY_RUN] virsh destroy ${DA_HOSTNAME} || true"
-            echo "[DRY_RUN] virsh undefine ${DA_HOSTNAME} --nvram || virsh undefine ${DA_HOSTNAME} || true"
-            echo "[DRY_RUN] rm -f \"${DA_VM_RAW}\" \"${DA_VM_LOG}\""
-        else
-            virsh destroy "${DA_HOSTNAME}" >/dev/null 2>&1 || true
-            virsh undefine "${DA_HOSTNAME}" --nvram >/dev/null 2>&1 || virsh undefine "${DA_HOSTNAME}" >/dev/null 2>&1 || true
-
-            # Delete actual image/log files
-            if [ -d "${DA_VM_IMAGE_DIR}" ]; then
-                echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 11] Removing old DA-master image files in ${DA_VM_IMAGE_DIR} (raw/log and all contents)."
-                # Remove all files in the VM directory (raw, log, and any other files)
-                sudo rm -rf "${DA_VM_IMAGE_DIR}"/* 2>/dev/null || true
-                # Also try to remove the directory itself if empty
-                sudo rmdir "${DA_VM_IMAGE_DIR}" 2>/dev/null || true
-                log "[STEP 11] Old DA-master image directory ${DA_VM_IMAGE_DIR} cleaned up"
-            else
-                # Fallback in case of old layout (/stellar/da/images/da-master.raw)
-                local fallback_raw="${DA_INSTALL_DIR}/images/${DA_HOSTNAME}.raw"
-                local fallback_log="${DA_INSTALL_DIR}/images/${DA_HOSTNAME}.log"
-                if [ -f "${fallback_raw}" ] || [ -f "${fallback_log}" ]; then
-                    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 11] Removing old DA-master image files (fallback location)."
-                    sudo rm -f "${fallback_raw}" "${fallback_log}" 2>/dev/null || true
-                fi
-            fi
-        fi
-    fi
 
 
     ############################################################
@@ -10445,8 +10989,7 @@ step_11_da_master_deploy() {
     ############################################################
     # 1) Memory
     local _DA_MEM_INPUT
-    _DA_MEM_INPUT="$(whiptail_inputbox "STEP 11 - DA Memory Configuration" "Please enter the memory (GB) to allocate to the DA-master VM.\n\nCurrent default: ${DA_MEMORY_GB} GB" "${DA_MEMORY_GB}" 12 70)"
-
+    _DA_MEM_INPUT="$(whiptail_inputbox "STEP 11 - DA Memory Configuration" "Please enter the memory (GB) to allocate to the DA-master VM.\n\nCurrent default: ${DA_MEMORY_GB} GB" "${DA_MEMORY_GB}" 12 70)" || return 2
     if [ $? -eq 0 ] && [ -n "${_DA_MEM_INPUT}" ]; then
         if [[ "${_DA_MEM_INPUT}" =~ ^[0-9]+$ ]] && [ "${_DA_MEM_INPUT}" -gt 0 ]; then
             DA_MEMORY_GB="${_DA_MEM_INPUT}"
@@ -10457,8 +11000,7 @@ step_11_da_master_deploy() {
 
     # 2) vCPU
     local _DA_VCPU_INPUT
-    _DA_VCPU_INPUT="$(whiptail_inputbox "STEP 11 - DA vCPU Configuration" "Please enter the number of vCPUs for the DA-master VM.\n\nCurrent default: ${DA_VCPUS}" "${DA_VCPUS}" 12 70)"
-
+    _DA_VCPU_INPUT="$(whiptail_inputbox "STEP 11 - DA vCPU Configuration" "Please enter the number of vCPUs for the DA-master VM.\n\nCurrent default: ${DA_VCPUS}" "${DA_VCPUS}" 12 70)" || return 2
     if [ $? -eq 0 ] && [ -n "${_DA_VCPU_INPUT}" ]; then
         if [[ "${_DA_VCPU_INPUT}" =~ ^[0-9]+$ ]] && [ "${_DA_VCPU_INPUT}" -gt 0 ]; then
             DA_VCPUS="${_DA_VCPU_INPUT}"
@@ -10469,8 +11011,7 @@ step_11_da_master_deploy() {
 
     # 3) Disk size
     local _DA_DISK_INPUT
-    _DA_DISK_INPUT="$(whiptail_inputbox "STEP 11 - DA Disk Configuration" "Please enter the disk size (GB) for the DA-master VM.\n\nCurrent default: ${DA_DISK_GB} GB" "${DA_DISK_GB}" 12 70)"
-
+    _DA_DISK_INPUT="$(whiptail_inputbox "STEP 11 - DA Disk Configuration" "Please enter the disk size (GB) for the DA-master VM.\n\nCurrent default: ${DA_DISK_GB} GB" "${DA_DISK_GB}" 12 70)" || return 2
     if [ $? -eq 0 ] && [ -n "${_DA_DISK_INPUT}" ]; then
         if [[ "${_DA_DISK_INPUT}" =~ ^[0-9]+$ ]] && [ "${_DA_DISK_INPUT}" -gt 0 ]; then
             DA_DISK_GB="${_DA_DISK_INPUT}"
@@ -10484,6 +11025,10 @@ step_11_da_master_deploy() {
     fi
 
     # Convert memory to MB
+  if ! installer_vm_budget_check "DL + DA" "${DA_VCPUS}" "${DA_MEMORY_GB}" "${DL_VCPUS:-42}" "${DL_MEMORY_GB:-136}"; then
+    whiptail_msgbox "Insufficient host resources" "The combined DL and DA allocation exceeds the host CPU or memory budget. Adjust the VM settings before deployment." 14 80
+    return 1
+  fi
     local DA_MEMORY_MB=$(( DA_MEMORY_GB * 1024 ))
 
 
@@ -10542,6 +11087,63 @@ Execute virt_deploy_uvp_centos.sh with the above settings?"
     if [[ ${confirm_rc} -ne 0 ]]; then
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 11] User canceled DA-master deploy."
         return 2  # Return 2 to indicate cancellation
+    fi
+
+  # Existing domain cleanup starts only after artifact, resource, and final user confirmation.
+    local -a cluster_vms
+    mapfile -t cluster_vms < <(list_da_domains)
+    if [[ ${#cluster_vms[@]} -gt 0 ]]; then
+        local vm_list_str
+        vm_list_str=$(printf '%s\n' "${cluster_vms[@]}")
+        if ! confirm_destroy_vm_batch "STEP 11 - DA Deployment" "${vm_list_str}" "DA"; then
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 11] Redeploy canceled by user. Skipping."
+            return 2
+        fi
+        local vm
+        for vm in "${cluster_vms[@]}"; do
+            cleanup_dl_da_vm_and_images "${vm}" "${DL_INSTALL_DIR}" "${DA_INSTALL_DIR}" "${_DRY_RUN}"
+        done
+    fi
+    if virsh dominfo "${DA_HOSTNAME}" >/dev/null 2>&1; then
+        # Strong warning using common helper
+        if ! confirm_destroy_vm "${DA_HOSTNAME}" "STEP 11 - DA Deployment"; then
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 11] Existing VM detected, user chose to keep it. Skipping."
+            return 2
+        fi
+
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 11] Destroying and undefining existing ${DA_HOSTNAME}..."
+
+        # DA VM disk path: based on /stellar/da/images/da-master/da-master.raw
+        local DA_VM_IMAGE_DIR="${DA_INSTALL_DIR}/images/${DA_HOSTNAME}"
+        local DA_VM_RAW="${DA_VM_IMAGE_DIR}/${DA_HOSTNAME}.raw"
+        local DA_VM_LOG="${DA_VM_IMAGE_DIR}/${DA_HOSTNAME}.log"
+
+        if [ "${_DRY_RUN}" -eq 1 ]; then
+            echo "[DRY_RUN] virsh destroy ${DA_HOSTNAME} || true"
+            echo "[DRY_RUN] virsh undefine ${DA_HOSTNAME} --nvram || virsh undefine ${DA_HOSTNAME} || true"
+            echo "[DRY_RUN] rm -f \"${DA_VM_RAW}\" \"${DA_VM_LOG}\""
+        else
+            virsh destroy "${DA_HOSTNAME}" >/dev/null 2>&1 || true
+            virsh undefine "${DA_HOSTNAME}" --nvram >/dev/null 2>&1 || virsh undefine "${DA_HOSTNAME}" >/dev/null 2>&1 || true
+
+            # Delete actual image/log files
+            if [ -d "${DA_VM_IMAGE_DIR}" ]; then
+                echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 11] Removing old DA-master image files in ${DA_VM_IMAGE_DIR} (raw/log and all contents)."
+                # Remove all files in the VM directory (raw, log, and any other files)
+                sudo rm -rf "${DA_VM_IMAGE_DIR}"/* 2>/dev/null || true
+                # Also try to remove the directory itself if empty
+                sudo rmdir "${DA_VM_IMAGE_DIR}" 2>/dev/null || true
+                log "[STEP 11] Old DA-master image directory ${DA_VM_IMAGE_DIR} cleaned up"
+            else
+                # Fallback in case of old layout (/stellar/da/images/da-master.raw)
+                local fallback_raw="${DA_INSTALL_DIR}/images/${DA_HOSTNAME}.raw"
+                local fallback_log="${DA_INSTALL_DIR}/images/${DA_HOSTNAME}.log"
+                if [ -f "${fallback_raw}" ] || [ -f "${fallback_log}" ]; then
+                    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 11] Removing old DA-master image files (fallback location)."
+                    sudo rm -f "${fallback_raw}" "${fallback_log}" 2>/dev/null || true
+                fi
+            fi
+        fi
     fi
 
     echo
@@ -10723,7 +11325,7 @@ Do you want to continue?"
                   --yesno "${centered_msg}" "${dialog_height}" "${dialog_width}"
     then
         log "User canceled STEP 12 execution."
-        return 0
+        return 2
     fi
 
     ###########################################################################
@@ -11387,7 +11989,7 @@ Do you want to continue?"
                     --yesno "${centered_msg}" "${dialog_height}" "${dialog_width}"
       then
         log "User canceled STEP 12 execution."
-        return 0
+        return 2
       fi
       # Continue with existing SR-IOV logic below
     else
@@ -11434,7 +12036,7 @@ Do you want to continue?"
                     --yesno "${centered_msg}" "${dialog_height}" "${dialog_width}"
       then
         log "User canceled STEP 12 execution."
-        return 0
+        return 2
       fi
       # Continue with existing SR-IOV logic below
     fi
@@ -12651,7 +13253,7 @@ step_13_install_dp_cli() {
                   --yesno "${centered_msg}" "${dialog_height}" "${dialog_width}"
     then
         log "User canceled STEP 13 execution."
-        return 0
+        return 2
     fi
 
     # 0) Prepare error log file
@@ -12899,7 +13501,7 @@ EOF
 
     # 8) syslog group
     if id stellar >/dev/null 2>&1; then
-        run_cmd "usermod -a -G syslog stellar"
+        run_cmd "usermod -a -G syslog stellar" || return $?
     else
         log "[WARN] User 'stellar' does not exist, skipping syslog group addition."
     fi
@@ -12964,13 +13566,13 @@ EOF
 
 1. Test/Execute Appliance CLI:
    Simply run: aella_cli
-   
+
    This will launch the appliance CLI interface.
 
 2. Automatic CLI on New Login:
    When you connect to this KVM host as the 'stellar' user,
    the appliance CLI will automatically appear.
-   
+
    The login shell has been configured to use aella_cli,
    so you don't need to run any commands manually.
 
@@ -13529,12 +14131,12 @@ menu_config() {
       3>&1 1>&2 2>&3)
     local menu_rc=$?
     set -e
-    
+
     if [[ ${menu_rc} -ne 0 ]]; then
       # ESC or Cancel pressed - go back to main menu
       break
     fi
-    
+
     # Additional check: if choice is empty, also break
     if [[ -z "${choice}" ]]; then
       break
@@ -13551,14 +14153,14 @@ menu_config() {
           read -r dialog_height dialog_width <<< "${dialog_dims}"
           local centered_msg
           centered_msg=$(center_message "Current DRY_RUN=1 (simulation mode).\n\nChange to DRY_RUN=0 to execute actual commands?")
-          
+
           # Temporarily disable set -e to handle cancel gracefully
           set +e
           whiptail --title "DRY_RUN Configuration" \
                    --yesno "${centered_msg}" "${dialog_height}" "${dialog_width}"
           local dry_toggle_rc=$?
           set -e
-          
+
           if [[ ${dry_toggle_rc} -eq 0 ]]; then
             DRY_RUN=0
           fi
@@ -13570,14 +14172,14 @@ menu_config() {
           read -r dialog_height dialog_width <<< "${dialog_dims}"
           local centered_msg
           centered_msg=$(center_message "Current DRY_RUN=0 (actual execution mode).\n\nSafely change to DRY_RUN=1 (simulation mode)?")
-          
+
           # Temporarily disable set -e to handle cancel gracefully
           set +e
           whiptail --title "DRY_RUN Configuration" \
                    --yesno "${centered_msg}" "${dialog_height}" "${dialog_width}"
           local dry_toggle_rc=$?
           set -e
-          
+
           if [[ ${dry_toggle_rc} -eq 0 ]]; then
             DRY_RUN=1
           fi
@@ -13593,7 +14195,7 @@ menu_config() {
         new_ver=$(whiptail_inputbox "DP_VERSION Configuration" "Enter DP version (e.g., 6.5.0)." "${DP_VERSION}" 10 60)
         local ver_rc=$?
         set -e
-        
+
         if [[ ${ver_rc} -ne 0 ]] || [[ -z "${new_ver}" ]]; then
           continue
         fi
@@ -13623,7 +14225,7 @@ menu_config() {
         read -r dialog_height dialog_width <<< "${dialog_dims}"
         local centered_pass_msg
         centered_pass_msg=$(center_message "Enter ACPS password.\n(This value will be saved to the config file and automatically used in STEP 09)")
-        
+
         # Temporarily disable set -e to handle cancel gracefully
         set +e
         pass=$(whiptail --title "ACPS Password Configuration" \
@@ -13649,7 +14251,7 @@ menu_config() {
         new_url=$(whiptail_inputbox "ACPS URL Configuration" "Enter ACPS BASE URL." "${ACPS_BASE_URL}" 10 70)
         local url_rc=$?
         set -e
-        
+
         if [[ ${url_rc} -ne 0 ]] || [[ -z "${new_url}" ]]; then
           continue
         fi
@@ -13665,7 +14267,7 @@ menu_config() {
         local current_type="${CLUSTER_NIC_TYPE:-BRIDGE}"
         local type_choice
         local new_type=""
-        
+
         # Temporarily disable set -e to handle cancel gracefully
         set +e
         type_choice=$(whiptail --title "Cluster Interface Type Configuration" \
@@ -13676,11 +14278,11 @@ menu_config() {
           3>&1 1>&2 2>&3)
         local type_rc=$?
         set -e
-        
+
         if [[ ${type_rc} -ne 0 ]] || [[ -z "${type_choice}" ]]; then
           continue
         fi
-        
+
         case "${type_choice}" in
           "1")
             new_type="SRIOV"
@@ -13692,7 +14294,7 @@ menu_config() {
             continue
             ;;
         esac
-        
+
         # Confirm mode change
         if [[ "${new_type}" != "${current_type}" ]]; then
           local switch_msg=""
@@ -13701,7 +14303,7 @@ menu_config() {
           elif [[ "${current_type}" == "BRIDGE" ]] && [[ "${new_type}" == "SRIOV" ]]; then
             switch_msg="Switching from Bridge to SR-IOV mode:\n\n• Existing bridge will be removed\n• SR-IOV VFs will be created\n• STEP 03 must be re-executed"
           fi
-          
+
           if [[ -n "${switch_msg}" ]]; then
             set +e
             whiptail --title "Cluster Interface Type Change" \
@@ -13709,21 +14311,21 @@ menu_config() {
               15 70
             local confirm_rc=$?
             set -e
-            
+
             if [[ ${confirm_rc} -ne 0 ]]; then
               continue
             fi
           fi
         fi
-        
+
         CLUSTER_NIC_TYPE="${new_type}"
         save_config
-        
+
         local info_msg="CLUSTER_NIC_TYPE has been set to '${CLUSTER_NIC_TYPE}'."
         if [[ "${new_type}" != "${current_type}" ]]; then
           info_msg="${info_msg}\n\n⚠️  IMPORTANT: Re-run STEP 03 to apply the mode change."
         fi
-        
+
         whiptail_msgbox "Cluster Interface Type Configuration" "${info_msg}" 10 70
         ;;
 
@@ -13778,1091 +14380,9 @@ show_log() {
 }
 
 # Build validation summary and return as English message
-build_validation_summary() {
-  local validation_log="$1"   # Can check based on log if needed, but here we re-check actual status
 
-  # Load config to get CLUSTER_NIC_TYPE
-  load_config
 
-  local ok_msgs=()
-  local warn_msgs=()
-  local err_msgs=()
 
-  # Determine network mode (SR-IOV or Bridge)
-  local cluster_nic_type="${CLUSTER_NIC_TYPE:-BRIDGE}"
-  local is_bridge_mode=0
-  if [[ "${cluster_nic_type}" == "BRIDGE" ]]; then
-    is_bridge_mode=1
-  fi
-
-  ###############################
-  # 1. HWE kernel + IOMMU(grub)
-  ###############################
-  # Criteria:
-  #   If dpkg -l output contains any of the following strings, consider HWE kernel installation complete
-  #     - linux-image-generic-hwe-24.04
-  #     - linux-generic-hwe-24.04
-
-  local hwe_found=0
-
-  # Use || true so script doesn't die even if dpkg -l fails
-  if LANG=C dpkg -l 2>/dev/null | grep -qE 'linux-(image-)?generic-hwe-24\.04' || true; then
-    # grep returns exit 0 if match found, exit 1 if not found
-    if LANG=C dpkg -l 2>/dev/null | grep -E 'linux-(image-)?generic-hwe-24\.04' >/dev/null; then
-      hwe_found=1
-    fi
-  fi
-
-  if (( hwe_found == 1 )); then
-    # HWE kernel series is installed
-    if grep -q 'intel_iommu=on' /etc/default/grub && grep -q 'iommu=pt' /etc/default/grub; then
-      ok_msgs+=("HWE kernel series (linux-*-generic-hwe-24.04) + GRUB IOMMU options (intel_iommu=on iommu=pt) applied")
-    else
-      warn_msgs+=("HWE kernel series is installed but GRUB IOMMU options may differ from installation guide.")
-      warn_msgs+=("  → ACTION: Re-run STEP 05 (Kernel Tuning) to configure IOMMU parameters")
-      warn_msgs+=("  → MANUAL: Edit /etc/default/grub and add 'intel_iommu=on iommu=pt' to GRUB_CMDLINE_LINUX, then run 'sudo update-grub'")
-    fi
-  else
-    # Only WARN here
-    warn_msgs+=("Could not find linux-image-generic-hwe-24.04 / linux-generic-hwe-24.04 packages.")
-    warn_msgs+=("  → ACTION: Re-run STEP 02 (HWE Kernel Installation)")
-    warn_msgs+=("  → VERIFY: Check current kernel with 'uname -r' and compare with installation guide")
-  fi
-
-
-
-  ###############################
-  # 2. NIC(mgt, cltr0) / Network
-  ###############################
-  if ip link show mgt >/dev/null 2>&1 && ip link show cltr0 >/dev/null 2>&1; then
-    ok_msgs+=("mgt / cltr0 interface rename applied")
-  else
-    err_msgs+=("mgt or cltr0 interface not visible.")
-    err_msgs+=("  → ACTION: Re-run STEP 03 (NIC/ifupdown Configuration)")
-    err_msgs+=("  → CHECK: Verify /etc/udev/rules.d/99-custom-ifnames.rules exists and contains correct PCI addresses")
-    err_msgs+=("  → CHECK: Verify /etc/network/interfaces.d/00-cltr0.cfg exists")
-    err_msgs+=("  → MANUAL: Run 'sudo udevadm control --reload' and 'sudo udevadm trigger' then reboot")
-  fi
-
-  # Check include setting in /etc/network/interfaces
-  if grep -qE '^source /etc/network/interfaces.d/\*' /etc/network/interfaces 2>/dev/null; then
-    ok_msgs+=("/etc/network/interfaces include setting for /etc/network/interfaces.d/* confirmed")
-  else
-    warn_msgs+=("/etc/network/interfaces does not have 'source /etc/network/interfaces.d/*' line.")
-    warn_msgs+=("  → ACTION: Re-run STEP 03 (NIC/ifupdown Configuration)")
-    warn_msgs+=("  → MANUAL: Add 'source /etc/network/interfaces.d/*' to /etc/network/interfaces")
-  fi
-
-  # Check networking service: enabled status is more important than active status
-  # In Ubuntu 16.04 with ifupdown, networking service may be inactive after boot
-  # but interfaces can still work correctly. Check both enabled status and actual interface state.
-  local networking_enabled=0
-  local mgt_interface_up=0
-  
-  if systemctl is-enabled --quiet networking 2>/dev/null; then
-    networking_enabled=1
-  fi
-  
-  # Check if mgt interface is UP and has an IP address
-  if ip link show mgt 2>/dev/null | grep -q "state UP" && ip addr show mgt 2>/dev/null | grep -q "inet "; then
-    mgt_interface_up=1
-  fi
-  
-  if [[ ${networking_enabled} -eq 1 ]] && [[ ${mgt_interface_up} -eq 1 ]]; then
-    ok_msgs+=("ifupdown networking service enabled and mgt interface is UP with IP")
-  elif [[ ${mgt_interface_up} -eq 1 ]]; then
-    # Interface is working, but service might not be enabled (less critical)
-    warn_msgs+=("mgt interface is UP, but networking service may not be enabled for auto-start.")
-    warn_msgs+=("  → ACTION: Re-run STEP 03 (NIC/ifupdown Configuration)")
-    warn_msgs+=("  → MANUAL: Run 'sudo systemctl enable networking' to enable auto-start on boot")
-  elif [[ ${networking_enabled} -eq 1 ]]; then
-    # Service is enabled but interface is not up
-    warn_msgs+=("networking service is enabled, but mgt interface may not be UP or configured.")
-    warn_msgs+=("  → ACTION: Re-run STEP 03 (NIC/ifupdown Configuration)")
-    warn_msgs+=("  → MANUAL: Run 'sudo ifup mgt' to bring up the interface")
-    warn_msgs+=("  → CHECK: Verify /etc/network/interfaces syntax with 'ifup --dry-run mgt'")
-  else
-    # Neither enabled nor interface up
-    warn_msgs+=("networking service is not enabled and mgt interface may not be configured.")
-    warn_msgs+=("  → ACTION: Re-run STEP 03 (NIC/ifupdown Configuration)")
-    warn_msgs+=("  → MANUAL: Run 'sudo systemctl enable networking' and 'sudo ifup mgt'")
-    warn_msgs+=("  → CHECK: Verify /etc/network/interfaces syntax with 'ifup --dry-run mgt'")
-  fi
-
-  ###############################
-  # 3. KVM / Libvirt
-  ###############################
-  if [ -c /dev/kvm ]; then
-    ok_msgs+=("/dev/kvm device exists: KVM virtualization available")
-  elif lsmod | egrep -q '^(kvm|kvm_intel|kvm_amd)\b'; then
-    ok_msgs+=("kvm-related kernel modules loaded (based on lsmod)")
-  else
-    warn_msgs+=("Cannot verify kvm device (/dev/kvm) or kvm modules.")
-    warn_msgs+=("  → CHECK: Verify BIOS VT-x/VT-d settings are enabled")
-    warn_msgs+=("  → CHECK: Run 'lsmod | grep kvm' to verify kernel modules")
-    warn_msgs+=("  → ACTION: If modules not loaded, re-run STEP 04 (KVM/Libvirt Installation)")
-  fi
-
-  if systemctl is-active --quiet libvirtd; then
-    ok_msgs+=("libvirtd service active")
-  else
-    err_msgs+=("libvirtd service is inactive.")
-    err_msgs+=("  → ACTION: Re-run STEP 04 (KVM/Libvirt Installation)")
-    err_msgs+=("  → MANUAL: Run 'sudo systemctl enable --now libvirtd'")
-    err_msgs+=("  → CHECK: Verify service status with 'sudo systemctl status libvirtd'")
-  fi
-
-  ###############################
-  # 4. Kernel tuning / KSM / Swap
-  ###############################
-  if sysctl vm.min_free_kbytes 2>/dev/null | grep -q '1048576'; then
-    ok_msgs+=("vm.min_free_kbytes = 1048576 (OOM prevention tuning applied)")
-  else
-    warn_msgs+=("vm.min_free_kbytes value may differ from installation guide (expected: 1048576).")
-    warn_msgs+=("  → ACTION: Re-run STEP 05 (Kernel Tuning)")
-    warn_msgs+=("  → CHECK: Verify /etc/sysctl.d/*.conf contains 'vm.min_free_kbytes=1048576'")
-    warn_msgs+=("  → MANUAL: Run 'sudo sysctl -w vm.min_free_kbytes=1048576' and add to /etc/sysctl.conf")
-  fi
-
-  if [[ -f /sys/kernel/mm/ksm/run ]]; then
-    local ksm_run
-    ksm_run=$(cat /sys/kernel/mm/ksm/run 2>/dev/null)
-    if [[ "${ksm_run}" = "0" ]]; then
-      ok_msgs+=("KSM disabled (run=0)")
-    else
-      warn_msgs+=("KSM is still enabled (run=${ksm_run}).")
-      warn_msgs+=("  → ACTION: Re-run STEP 05 (Kernel Tuning)")
-      warn_msgs+=("  → MANUAL: Run 'echo 0 | sudo tee /sys/kernel/mm/ksm/run'")
-    fi
-  fi
-
-  if swapon --show | grep -q .; then
-    warn_msgs+=("swap is still enabled.")
-    warn_msgs+=("  → ACTION: Re-run STEP 05 (Kernel Tuning)")
-    warn_msgs+=("  → MANUAL: Run 'sudo swapoff -a' and comment out /swap.img in /etc/fstab")
-  else
-    ok_msgs+=("swap disabled")
-  fi
-
-  ###############################
-  # 5. NTPsec
-  ###############################
-  if systemctl is-active --quiet ntpsec; then
-    ok_msgs+=("ntpsec service active")
-  else
-    warn_msgs+=("ntpsec service is not active.")
-    warn_msgs+=("  → ACTION: Re-run STEP 06 (SR-IOV + NTPsec)")
-    warn_msgs+=("  → MANUAL: Run 'sudo systemctl enable --now ntpsec'")
-    warn_msgs+=("  → CHECK: Verify configuration in /etc/ntpsec/ntp.conf")
-  fi
-
-  ###############################
-  # 5.5. SR-IOV driver (iavf/i40evf)
-  ###############################
-  if [[ "${CLUSTER_NIC_TYPE}" != "BRIDGE" ]]; then
-    local sriov_modules
-    sriov_modules=$(lsmod | grep -E '^(iavf|i40evf)\b' 2>/dev/null || echo "")
-    if [[ -n "${sriov_modules}" ]]; then
-      ok_msgs+=("SR-IOV driver modules (iavf/i40evf) loaded")
-    else
-      # Check if module files exist (driver may be installed but not loaded)
-      if modinfo iavf >/dev/null 2>&1 || modinfo i40evf >/dev/null 2>&1; then
-        warn_msgs+=("SR-IOV driver modules (iavf/i40evf) are installed but not loaded.")
-        warn_msgs+=("  → ACTION: Re-run STEP 06 (SR-IOV + NTPsec)")
-        warn_msgs+=("  → MANUAL: Run 'sudo modprobe iavf' or 'sudo modprobe i40evf'")
-        warn_msgs+=("  → NOTE: Modules may need to be loaded after reboot or when VFs are created")
-      else
-        warn_msgs+=("SR-IOV driver modules (iavf/i40evf) are not installed or not available.")
-        warn_msgs+=("  → ACTION: Re-run STEP 06 (SR-IOV + NTPsec)")
-        warn_msgs+=("  → CHECK: Verify driver installation from GitHub (iavf-4.13.16)")
-      fi
-    fi
-  fi
-
-  ###############################
-  # 6. LVM / /stellar mount
-  ###############################
-  if grep -q 'lv_dl_root' /etc/fstab && grep -q 'lv_da_root' /etc/fstab; then
-    # Also check mount point directory existence
-    if [[ -d /stellar/dl && -d /stellar/da ]]; then
-      if mountpoint -q /stellar/dl && mountpoint -q /stellar/da; then
-        ok_msgs+=("lv_dl_root / lv_da_root registered in fstab and /stellar/dl, /stellar/da mounted")
-      else
-        warn_msgs+=("Registered in fstab but /stellar/dl or /stellar/da mount seems missing.")
-        warn_msgs+=("  → ACTION: Re-run STEP 07 (LVM Storage Configuration)")
-        warn_msgs+=("  → MANUAL: Run 'sudo mount -a' to mount all filesystems")
-        warn_msgs+=("  → CHECK: Verify mount with 'mount | grep stellar'")
-      fi
-    else
-      warn_msgs+=("/stellar/dl or /stellar/da directory does not exist.")
-      warn_msgs+=("  → ACTION: Re-run STEP 07 (LVM Storage Configuration)")
-      warn_msgs+=("  → MANUAL: Run 'sudo mkdir -p /stellar/dl /stellar/da' then 'sudo mount -a'")
-    fi
-  else
-    err_msgs+=("/etc/fstab does not have lv_dl_root / lv_da_root entries.")
-    err_msgs+=("  → ACTION: Re-run STEP 07 (LVM Storage Configuration)")
-    err_msgs+=("  → CHECK: Verify LVM volumes exist with 'sudo lvs'")
-    err_msgs+=("  → MANUAL: Add entries to /etc/fstab: /dev/ubuntu-vg/lv_dl_root and /dev/ubuntu-vg/lv_da_root")
-  fi
-
-  ###############################
-  # 7. VM deployment status / SR-IOV / CPU pin / CD-ROM
-  ###############################
-  local dl_defined=0
-  local da_defined=0
-  local dl_domains=()
-  local da_domains=()
-
-  # Check for any dl-* domains (dl-master, dl-worker1, dl-worker2, etc.)
-  while IFS= read -r domain; do
-    if [[ -n "$domain" ]] && virsh dominfo "$domain" >/dev/null 2>&1; then
-      dl_domains+=("$domain")
-      dl_defined=1
-    fi
-  done < <(virsh list --all --name 2>/dev/null | grep -E '^dl-' || true)
-
-  # Check for any da-* domains (da-master, da-worker1, da-worker2, etc.)
-  while IFS= read -r domain; do
-    if [[ -n "$domain" ]] && virsh dominfo "$domain" >/dev/null 2>&1; then
-      da_domains+=("$domain")
-      da_defined=1
-    fi
-  done < <(virsh list --all --name 2>/dev/null | grep -E '^da-' || true)
-
-  # 7-1. VM definition existence
-  if (( dl_defined == 1 && da_defined == 1 )); then
-    local dl_list="${dl_domains[*]}"
-    local da_list="${da_domains[*]}"
-    ok_msgs+=("dl/da domain(s) definition complete (dl: ${dl_list}, da: ${da_list})")
-  elif (( dl_defined == 1 || da_defined == 1 )); then
-    if (( dl_defined == 1 )); then
-      local dl_list="${dl_domains[*]}"
-      warn_msgs+=("Only dl domain(s) are defined: ${dl_list}")
-      warn_msgs+=("  → ACTION: Re-run STEP 11 (DA VM Deployment)")
-    else
-      local da_list="${da_domains[*]}"
-      warn_msgs+=("Only da domain(s) are defined: ${da_list}")
-      warn_msgs+=("  → ACTION: Re-run STEP 10 (DL VM Deployment)")
-    fi
-  else
-    warn_msgs+=("dl/da domain(s) (e.g., dl-master, dl-worker1-3, da-master, da-worker1-3) not yet defined.")
-    warn_msgs+=("  → NOTE: This is normal if before STEP 10/11 execution")
-    warn_msgs+=("  → ACTION: Complete STEP 09 (DP Download) then run STEP 10 and STEP 11")
-  fi
-
-  # 7-2. dl-* domain(s) detailed validation (only if defined)
-  if (( dl_defined == 1 )) && (( ${#dl_domains[@]} > 0 )); then
-    # Use first dl-* domain for validation (prefer dl-master if exists, otherwise first one)
-    local dl_vm=""
-    local found_master=0
-    for domain in "${dl_domains[@]}"; do
-      if [[ "$domain" == "dl-master" ]]; then
-        dl_vm="dl-master"
-        found_master=1
-        break
-      fi
-    done
-    if [[ $found_master -eq 0 ]]; then
-      dl_vm="${dl_domains[0]}"
-    fi
-
-    # SR-IOV hostdev (only check in SR-IOV mode, not in Bridge mode)
-    if [[ ${is_bridge_mode} -eq 0 ]]; then
-      # SR-IOV mode: check for hostdev
-      if virsh dumpxml "${dl_vm}" 2>/dev/null | grep -q '<hostdev '; then
-        ok_msgs+=("${dl_vm} SR-IOV VF(hostdev) passthrough configuration detected")
-      else
-        warn_msgs+=("${dl_vm} XML does not have hostdev(SR-IOV) configuration yet.")
-        warn_msgs+=("  → ACTION: Re-run STEP 12 (SR-IOV / CPU Affinity Configuration)")
-        warn_msgs+=("  → CHECK: Verify SR-IOV VFs are available with 'lspci | grep Virtual Function'")
-      fi
-    else
-      # Bridge mode: check for bridge interface instead (SR-IOV not required in Bridge mode)
-      local bridge_name="${CLUSTER_BRIDGE_NAME:-br-cluster}"
-      if virsh dumpxml "${dl_vm}" 2>/dev/null | grep -qE "interface.*type=['\"]bridge['\"]" && \
-         virsh dumpxml "${dl_vm}" 2>/dev/null | grep -qE "source bridge=['\"]${bridge_name}['\"]"; then
-        ok_msgs+=("${dl_vm} Bridge interface (${bridge_name}) configuration detected (Bridge mode)")
-      elif virsh dumpxml "${dl_vm}" 2>/dev/null | grep -qE "interface.*type=['\"]bridge['\"]"; then
-        # Bridge interface exists but may be different bridge
-        ok_msgs+=("${dl_vm} Bridge interface configuration detected (Bridge mode)")
-      else
-        warn_msgs+=("${dl_vm} XML does not have bridge interface configuration.")
-        warn_msgs+=("  → ACTION: Re-run STEP 12 (Bridge / CPU Affinity Configuration)")
-        warn_msgs+=("  → NOTE: In Bridge mode, VMs use bridge interfaces instead of SR-IOV")
-      fi
-    fi
-
-    # CPU pinning(cputune)
-    if virsh dumpxml "${dl_vm}" 2>/dev/null | grep -q '<cputune>'; then
-      ok_msgs+=("${dl_vm} CPU pinning(cputune) configuration detected")
-    else
-      warn_msgs+=("${dl_vm} XML does not have CPU pinning(cputune) configuration.")
-      warn_msgs+=("  → ACTION: Re-run STEP 12 (SR-IOV / CPU Affinity Configuration)")
-      warn_msgs+=("  → NOTE: NUMA-based vCPU placement may not be applied without this")
-    fi
-
-    # CD-ROM / ISO connection status
-    # Check if there is a CD-ROM disk device with ISO file source (excluding seed ISO which is required for Cloud-Init)
-    local has_non_seed_cdrom_iso=0
-    local cdrom_xml
-    cdrom_xml="$(virsh dumpxml "${dl_vm}" 2>/dev/null | grep -A 10 -E "device=['\"]cdrom['\"]" || true)"
-    
-    if [[ -n "${cdrom_xml}" ]]; then
-      # Check each CD-ROM device for non-seed ISO files
-      while IFS= read -r line; do
-        if echo "$line" | grep -q "<source.*\.iso"; then
-          # Check if it's NOT a seed ISO (seed ISO is required for Cloud-Init)
-          if ! echo "$line" | grep -qE "-seed\.iso['\"]"; then
-            has_non_seed_cdrom_iso=1
-            break
-          fi
-        fi
-      done <<< "${cdrom_xml}"
-    fi
-    
-    if [[ ${has_non_seed_cdrom_iso} -eq 1 ]]; then
-      warn_msgs+=("${dl_vm} XML still has CD-ROM device with non-seed ISO(.iso) file connected.")
-      warn_msgs+=("  → ACTION: Re-run STEP 12 to automatically remove CD-ROM devices")
-      warn_msgs+=("  → MANUAL (if needed): Remove ISO with 'virsh change-media ${dl_vm} --eject <device>'")
-      warn_msgs+=("  → MANUAL (if needed): Or detach CD-ROM with 'virsh detach-disk ${dl_vm} <device> --config'")
-      warn_msgs+=("  → NOTE: seed.iso files are required for Cloud-Init and should remain connected")
-    else
-      ok_msgs+=("${dl_vm} CD-ROM/ISO status OK (only seed ISO for Cloud-Init, or no CD-ROM with ISO)")
-    fi
-  fi
-
-  # 7-3. da-* domain(s) detailed validation (only if defined)
-  if (( da_defined == 1 )) && (( ${#da_domains[@]} > 0 )); then
-    # Use first da-* domain for validation (prefer da-master if exists, otherwise first one)
-    local da_vm=""
-    local found_master=0
-    for domain in "${da_domains[@]}"; do
-      if [[ "$domain" == "da-master" ]]; then
-        da_vm="da-master"
-        found_master=1
-        break
-      fi
-    done
-    if [[ $found_master -eq 0 ]]; then
-      da_vm="${da_domains[0]}"
-    fi
-
-    # SR-IOV hostdev (only check in SR-IOV mode, not in Bridge mode)
-    if [[ ${is_bridge_mode} -eq 0 ]]; then
-      # SR-IOV mode: check for hostdev
-      if virsh dumpxml "${da_vm}" 2>/dev/null | grep -q '<hostdev '; then
-        ok_msgs+=("${da_vm} SR-IOV VF(hostdev) passthrough configuration detected")
-      else
-        warn_msgs+=("${da_vm} XML does not have hostdev(SR-IOV) configuration yet.")
-        warn_msgs+=("  → ACTION: Re-run STEP 12 (SR-IOV / CPU Affinity Configuration)")
-        warn_msgs+=("  → CHECK: Verify SR-IOV VFs are available with 'lspci | grep Virtual Function'")
-      fi
-    else
-      # Bridge mode: check for bridge interface instead (SR-IOV not required in Bridge mode)
-      local bridge_name="${CLUSTER_BRIDGE_NAME:-br-cluster}"
-      if virsh dumpxml "${da_vm}" 2>/dev/null | grep -qE "interface.*type=['\"]bridge['\"]" && \
-         virsh dumpxml "${da_vm}" 2>/dev/null | grep -qE "source bridge=['\"]${bridge_name}['\"]"; then
-        ok_msgs+=("${da_vm} Bridge interface (${bridge_name}) configuration detected (Bridge mode)")
-      elif virsh dumpxml "${da_vm}" 2>/dev/null | grep -qE "interface.*type=['\"]bridge['\"]"; then
-        # Bridge interface exists but may be different bridge
-        ok_msgs+=("${da_vm} Bridge interface configuration detected (Bridge mode)")
-      else
-        warn_msgs+=("${da_vm} XML does not have bridge interface configuration.")
-        warn_msgs+=("  → ACTION: Re-run STEP 12 (Bridge / CPU Affinity Configuration)")
-        warn_msgs+=("  → NOTE: In Bridge mode, VMs use bridge interfaces instead of SR-IOV")
-      fi
-    fi
-
-    # CPU pinning(cputune)
-    if virsh dumpxml "${da_vm}" 2>/dev/null | grep -q '<cputune>'; then
-      ok_msgs+=("${da_vm} CPU pinning(cputune) configuration detected")
-    else
-      warn_msgs+=("${da_vm} XML does not have CPU pinning(cputune) configuration.")
-      warn_msgs+=("  → ACTION: Re-run STEP 12 (SR-IOV / CPU Affinity Configuration)")
-      warn_msgs+=("  → NOTE: NUMA-based vCPU placement may not be applied without this")
-    fi
-
-    # CD-ROM / ISO connection status
-    # Check if there is a CD-ROM disk device with ISO file source (excluding seed ISO which is required for Cloud-Init)
-    local has_non_seed_cdrom_iso=0
-    local cdrom_xml
-    cdrom_xml="$(virsh dumpxml "${da_vm}" 2>/dev/null | grep -A 10 -E "device=['\"]cdrom['\"]" || true)"
-    
-    if [[ -n "${cdrom_xml}" ]]; then
-      # Check each CD-ROM device for non-seed ISO files
-      while IFS= read -r line; do
-        if echo "$line" | grep -q "<source.*\.iso"; then
-          # Check if it's NOT a seed ISO (seed ISO is required for Cloud-Init)
-          if ! echo "$line" | grep -qE "-seed\.iso['\"]"; then
-            has_non_seed_cdrom_iso=1
-            break
-          fi
-        fi
-      done <<< "${cdrom_xml}"
-    fi
-    
-    if [[ ${has_non_seed_cdrom_iso} -eq 1 ]]; then
-      warn_msgs+=("${da_vm} XML still has CD-ROM device with non-seed ISO(.iso) file connected.")
-      warn_msgs+=("  → ACTION: Re-run STEP 12 to automatically remove CD-ROM devices")
-      warn_msgs+=("  → MANUAL (if needed): Remove ISO with 'virsh change-media ${da_vm} --eject <device>'")
-      warn_msgs+=("  → MANUAL (if needed): Or detach CD-ROM with 'virsh detach-disk ${da_vm} <device> --config'")
-      warn_msgs+=("  → NOTE: seed.iso files are required for Cloud-Init and should remain connected")
-    else
-      ok_msgs+=("${da_vm} CD-ROM/ISO status OK (only seed ISO for Cloud-Init, or no CD-ROM with ISO)")
-    fi
-  fi
-
-  ###############################
-  # 8. libvirt hooks / ipset status (optional but important)
-  ###############################
-  if [[ -f /etc/libvirt/hooks/qemu ]]; then
-    ok_msgs+=("/etc/libvirt/hooks/qemu script exists")
-  else
-    warn_msgs+=("Could not find /etc/libvirt/hooks/qemu script.")
-    warn_msgs+=("  → ACTION: Re-run STEP 08 (Libvirt Hooks Configuration)")
-    warn_msgs+=("  → NOTE: NAT and OOM restart automation may not work without this")
-  fi
-
-  ###############################
-  # 9. NFS backup for DP configuration (STEP 14)
-  ###############################
-  local nfs_export_dir="${NFS_BACKUP_EXPORT_DIR:-/stellarcyber}"
-  local nfs_pkg_ok=0
-  if dpkg -s nfs-kernel-server >/dev/null 2>&1; then
-    if dpkg -s nfs-kernel-server 2>/dev/null | grep -q '^Status: install ok installed'; then
-      nfs_pkg_ok=1
-    fi
-  fi
-
-  local nfs_sum_err=0 nfs_sum_warn=0
-  if [[ "${nfs_pkg_ok}" -eq 0 ]]; then
-    warn_msgs+=("[WARN] nfs-kernel-server is not installed (NFS backup / STEP 14).")
-    warn_msgs+=("  → ACTION: Run STEP 14 if DP configuration NFS backup is required on this host")
-    nfs_sum_warn=1
-  else
-    ok_msgs+=("[OK] nfs-kernel-server package is installed (NFS backup)")
-    if systemctl is-active --quiet nfs-server 2>/dev/null; then
-      ok_msgs+=("[OK] nfs-server service is active")
-    else
-      err_msgs+=("[ERROR] nfs-server service is not active.")
-      err_msgs+=("  → ACTION: sudo systemctl enable --now nfs-server")
-      nfs_sum_err=1
-    fi
-    if [[ -d "${nfs_export_dir}" ]]; then
-      ok_msgs+=("[OK] ${nfs_export_dir} exists")
-      local nfs_own="" nfs_mode=""
-      nfs_own=$(stat -c '%U:%G' "${nfs_export_dir}" 2>/dev/null || echo "")
-      nfs_mode=$(stat -c '%a' "${nfs_export_dir}" 2>/dev/null || echo "")
-      if [[ "${nfs_own}" == "stellar:stellar" ]]; then
-        ok_msgs+=("[OK] ${nfs_export_dir} ownership is stellar:stellar")
-      else
-        err_msgs+=("[ERROR] ${nfs_export_dir} ownership is ${nfs_own:-unknown} (expected stellar:stellar).")
-        err_msgs+=("  → ACTION: Re-run STEP 14 or sudo chown stellar:stellar ${nfs_export_dir}")
-        nfs_sum_err=1
-      fi
-      if [[ "${nfs_mode}" == "755" ]]; then
-        ok_msgs+=("[OK] ${nfs_export_dir} mode is 755")
-      else
-        warn_msgs+=("[WARN] ${nfs_export_dir} mode is ${nfs_mode:-unknown} (expected 755).")
-        warn_msgs+=("  → ACTION: Re-run STEP 14 or sudo chmod 755 ${nfs_export_dir}")
-        nfs_sum_warn=1
-      fi
-    else
-      err_msgs+=("[ERROR] NFS export directory ${nfs_export_dir} does not exist.")
-      err_msgs+=("  → ACTION: Re-run STEP 14")
-      nfs_sum_err=1
-    fi
-    if [[ -f /etc/exports ]] && grep -q 'XDR_NFS_BACKUP_BEGIN' /etc/exports && grep -q 'XDR_NFS_BACKUP_END' /etc/exports; then
-      ok_msgs+=("[OK] /etc/exports contains XDR NFS backup marker block")
-    else
-      err_msgs+=("[ERROR] /etc/exports does not contain the XDR NFS backup marker block.")
-      err_msgs+=("  → ACTION: Re-run STEP 14")
-      nfs_sum_err=1
-    fi
-    local nfs_unmanaged_b
-    nfs_unmanaged_b=$(xdr_nfs_unmanaged_export_line_count "${nfs_export_dir}")
-    if [[ "${nfs_unmanaged_b}" -eq 0 ]]; then
-      ok_msgs+=("[OK] No unmanaged ${nfs_export_dir} export lines outside XDR marker block")
-    else
-      warn_msgs+=("[WARN] Unmanaged ${nfs_export_dir} export entries exist outside XDR marker block (${nfs_unmanaged_b} line(s)).")
-      warn_msgs+=("  → NOTE: Legacy lines may cause exportfs warnings; edit /etc/exports manually if needed")
-      nfs_sum_warn=1
-    fi
-    set +e
-    local exportfs_out=""
-    exportfs_out=$(exportfs -v 2>&1)
-    local exportfs_rc=$?
-    set -e
-    if [[ ${exportfs_rc} -eq 0 ]] && echo "${exportfs_out}" | grep -qF "${nfs_export_dir}"; then
-      ok_msgs+=("[OK] exportfs -v includes ${nfs_export_dir}")
-    else
-      warn_msgs+=("[WARN] exportfs -v does not list ${nfs_export_dir} or exportfs failed.")
-      warn_msgs+=("  → CHECK: sudo exportfs -ra && sudo systemctl restart nfs-server")
-      nfs_sum_warn=1
-    fi
-  fi
-  if [[ "${nfs_sum_err}" -gt 0 ]]; then
-    ok_msgs+=("[INFO] NFS backup interpreted summary: [ERROR] NFS backup configuration is invalid")
-  elif [[ "${nfs_sum_warn}" -gt 0 ]]; then
-    ok_msgs+=("[INFO] NFS backup interpreted summary: [WARN] NFS backup configuration has non-fatal issues")
-  else
-    ok_msgs+=("[INFO] NFS backup interpreted summary: [OK] NFS backup configuration is valid")
-  fi
-
-  ###############################
-  # Build summary message (error → warning → normal)
-  ###############################
-  local summary=""
-  
-  # Count only main messages (not → ACTION, → CHECK, etc.)
-  local err_main_cnt=0
-  local warn_main_cnt=0
-  local ok_cnt=${#ok_msgs[@]}
-  
-  for msg in "${err_msgs[@]}"; do
-    if [[ ! "${msg}" =~ ^[[:space:]]*→ ]]; then
-      ((err_main_cnt++))
-    fi
-  done
-  
-  for msg in "${warn_msgs[@]}"; do
-    if [[ ! "${msg}" =~ ^[[:space:]]*→ ]]; then
-      ((warn_main_cnt++))
-    fi
-  done
-
-  # Build summary text for msgbox
-  summary+="Full Configuration Validation Summary\n\n"
-
-  # 1) Overall status
-  if (( err_main_cnt == 0 && warn_main_cnt == 0 )); then
-    summary+="✅ All validation items are normal.\n"
-    summary+="✅ No errors or warnings detected.\n\n"
-  elif (( err_main_cnt == 0 && warn_main_cnt > 0 )); then
-    summary+="⚠️  No critical errors, but ${warn_main_cnt} warning(s) found.\n"
-    summary+="⚠️  Please review [WARN] items below.\n\n"
-  else
-    summary+="❌ ${err_main_cnt} error(s) and ${warn_main_cnt} warning(s) detected.\n"
-    summary+="❌ Please address [ERROR] items first, then review [WARN] items.\n\n"
-  fi
-
-  # 2) ERROR first (most critical)
-  if (( err_main_cnt > 0 )); then
-    summary+="❌ [ERROR] - Critical Issues (Must Fix):\n"
-    summary+="─────────────────────────────────────────\n"
-    local idx=1
-    for msg in "${err_msgs[@]}"; do
-      if [[ "${msg}" =~ ^[[:space:]]*→ ]]; then
-        # This is an action/check line, add it directly
-        summary+="${msg}\n"
-      else
-        # This is a main error message
-        summary+="\n${idx}. ${msg}\n"
-        ((idx++))
-      fi
-    done
-    summary+="\n"
-  fi
-
-  # 3) Then WARN
-  if (( warn_main_cnt > 0 )); then
-    summary+="⚠️  [WARN] - Warnings (Recommended to Fix):\n"
-    summary+="─────────────────────────────────────────\n"
-    local idx=1
-    for msg in "${warn_msgs[@]}"; do
-      if [[ "${msg}" =~ ^[[:space:]]*→ ]]; then
-        # This is an action/check line, add it directly
-        summary+="${msg}\n"
-      else
-        # This is a main warning message
-        summary+="\n${idx}. ${msg}\n"
-        ((idx++))
-      fi
-    done
-    summary+="\n"
-  fi
-
-  # 4) OK summary
-  if (( err_main_cnt == 0 && warn_main_cnt == 0 )); then
-    summary+="✅ [OK] - All Validation Items:\n"
-    summary+="─────────────────────────────────────────\n"
-    summary+="All validation items match installation guide.\n"
-    summary+="No issues detected.\n"
-  else
-    summary+="✅ [OK] - Validated Items:\n"
-    summary+="─────────────────────────────────────────\n"
-    summary+="${ok_cnt} item(s) validated successfully.\n"
-    summary+="Items not listed above are all normal.\n"
-  fi
-
-  echo "${summary}"
-}
-
-
-
-menu_full_validation() {
-  # Full validation uses read-only commands, so must execute actual commands regardless of DRY_RUN
-  # set -e causes exit on any failure, so temporarily ignore errors in this block
-  set +e
-
-  local tmp_file="/tmp/xdr_full_validation_$(date '+%Y%m%d-%H%M%S').log"
-
-  {
-    load_config 2>/dev/null || true
-    local nfs_edir="${NFS_BACKUP_EXPORT_DIR:-/stellarcyber}"
-    local val_mgt_mode="${MGT_REDUNDANCY_MODE:-single}"
-
-    echo "========================================"
-    echo " XDR Installer Full Configuration Validation"
-    echo " Execution time: $(date '+%F %T')"
-        echo
-        echo " *** Press spacebar or down arrow to see next message." 
-        echo " *** Press q to exit this message."
-    echo "========================================"
-    echo
-
-    ##################################################
-    # 1. HWE kernel / IOMMU / GRUB configuration validation
-    ##################################################
-    echo "## 1. HWE kernel / IOMMU / GRUB configuration validation"
-    echo
-    echo "\$ uname -r"
-    uname -r 2>&1 || echo "[WARN] uname -r execution failed"
-    echo
-
-    echo "\$ dpkg -l | grep linux-image"
-    dpkg -l | grep linux-image 2>&1 || echo "[INFO] linux-image packages not displayed."
-    echo
-
-    echo "\$ grep GRUB_CMDLINE_LINUX /etc/default/grub"
-    grep GRUB_CMDLINE_LINUX /etc/default/grub 2>&1 || echo "[WARN] Could not find GRUB_CMDLINE_LINUX in /etc/default/grub."
-    echo
-
-    ##################################################
-    # 2. NIC / ifupdown / routing table validation
-    ##################################################
-    echo "## 2. NIC / ifupdown / routing table validation"
-    echo
-    echo "\$ ip link show"
-    ip link show 2>&1 || echo "[WARN] ip link show execution failed"
-    echo
-
-    echo "\$ ip addr show mgt"
-    ip addr show mgt 2>&1 || echo "[WARN] mgt interface not visible."
-    echo
-
-    if [[ "${val_mgt_mode}" == "active-passive" ]]; then
-      echo "[INFO] MGT_REDUNDANCY_MODE=active-passive (management bond — informational; interface may not exist until after reboot)"
-      echo "\$ cat /proc/net/bonding/mgt"
-      cat /proc/net/bonding/mgt 2>&1 || echo "[INFO] /proc/net/bonding/mgt not available (bond not up yet or before reboot)."
-      echo "\$ ip addr show mgtpri"
-      ip addr show mgtpri 2>&1 || echo "[INFO] mgtpri not visible (udev rename may apply after reboot)."
-      echo "\$ ip addr show mgtbak"
-      ip addr show mgtbak 2>&1 || echo "[INFO] mgtbak not visible (udev rename may apply after reboot)."
-      echo "\$ grep -E 'Currently Active Slave|Slave Interface|MII Status' /proc/net/bonding/mgt"
-      grep -E 'Currently Active Slave|Slave Interface|MII Status' /proc/net/bonding/mgt 2>&1 || echo "[INFO] Could not read bonding details from proc."
-      echo
-    fi
-
-    echo "\$ ip addr show cltr0"
-    ip addr show cltr0 2>&1 || echo "[WARN] cltr0 interface not visible."
-    echo
-
-    echo "\$ systemctl status networking --no-pager"
-    systemctl status networking --no-pager 2>&1 || echo "[WARN] networking service status check failed"
-    echo
-
-    echo "\$ ip route"
-    ip route 2>&1 || echo "[WARN] ip route execution failed"
-    echo
-
-    echo "\$ ip rule"
-    ip rule 2>&1 || echo "[WARN] ip rule execution failed"
-    echo
-
-    echo "\$ ip route show table rt_mgt"
-    ip route show table rt_mgt 2>&1 || echo "[INFO] rt_mgt routing table is empty or does not exist."
-    echo
-
-    ##################################################
-    # 3. KVM / Libvirt / default network validation
-    ##################################################
-    echo "## 3. KVM / Libvirt / default network validation"
-    echo
-
-    echo "\$ lsmod | grep kvm"
-    lsmod | grep kvm 2>&1 || echo "[WARN] kvm-related kernel modules do not seem to be loaded."
-    echo
-
-    echo "\$ kvm-ok"
-    if command -v kvm-ok >/dev/null 2>&1; then
-      kvm-ok 2>&1 || echo "[WARN] kvm-ok check failed (KVM may not be available)."
-    else
-      echo "[INFO] kvm-ok command not available (cpu-checker package not installed or not included by default in Ubuntu 24.04)."
-    fi
-    echo
-
-    echo "\$ systemctl status libvirtd --no-pager"
-    systemctl status libvirtd --no-pager 2>&1 || echo "[WARN] libvirtd service status check failed"
-    echo
-
-    echo "\$ systemctl status virtlogd.socket --no-pager"
-    systemctl status virtlogd.socket --no-pager 2>&1 || echo "[WARN] virtlogd.socket status check failed"
-    echo
-
-    echo "\$ virsh net-list --all"
-    virsh net-list --all 2>&1 || echo "[WARN] virsh net-list --all execution failed"
-    echo
-
-    echo "\$ virsh net-dumpxml default"
-    virsh net-dumpxml default 2>&1 || echo "[WARN] default network XML dump failed"
-    echo
-
-    ##################################################
-    # 4. Kernel tuning / KSM / Swap configuration validation
-    ##################################################
-    echo "## 4. Kernel tuning / KSM / Swap configuration validation"
-    echo
-
-    echo "\$ grep -n 'XDR_KERNEL_TUNING_' /etc/sysctl.conf"
-    grep -n 'XDR_KERNEL_TUNING_' /etc/sysctl.conf 2>&1 || echo "[INFO] /etc/sysctl.conf does not have XDR tuning block."
-    echo
-
-    echo "\$ sysctl net.ipv4.conf.all.arp_filter"
-    sysctl net.ipv4.conf.all.arp_filter 2>&1 || echo "[WARN] arp_filter value check failed"
-    echo
-
-    echo "\$ sysctl net.ipv4.conf.all.arp_announce"
-    sysctl net.ipv4.conf.all.arp_announce 2>&1 || echo "[WARN] arp_announce value check failed"
-    echo
-
-    echo "\$ sysctl net.ipv4.conf.all.arp_ignore"
-    sysctl net.ipv4.conf.all.arp_ignore 2>&1 || echo "[WARN] arp_ignore value check failed"
-    echo
-
-    echo "\$ sysctl net.ipv4.conf.all.ignore_routes_with_linkdown"
-    sysctl net.ipv4.conf.all.ignore_routes_with_linkdown 2>&1 || echo "[WARN] ignore_routes_with_linkdown value check failed"
-    echo
-
-    echo "\$ sysctl vm.min_free_kbytes"
-    sysctl vm.min_free_kbytes 2>&1 || echo "[WARN] vm.min_free_kbytes value check failed"
-    echo
-
-    echo "\$ sysctl net.ipv4.ip_forward"
-    sysctl net.ipv4.ip_forward 2>&1 || echo "[WARN] net.ipv4.ip_forward value check failed"
-    echo
-
-    if [[ -f /sys/kernel/mm/ksm/run ]]; then
-      echo "\$ cat /sys/kernel/mm/ksm/run"
-      cat /sys/kernel/mm/ksm/run 2>&1 || echo "[WARN] /sys/kernel/mm/ksm/run read failed"
-    else
-      echo "[INFO] /sys/kernel/mm/ksm/run file does not exist."
-    fi
-    echo
-
-    echo "\$ grep swap.img /etc/fstab"
-    grep swap.img /etc/fstab 2>&1 || echo "[INFO] /etc/fstab does not have swap.img entry or it is already commented out."
-    echo
-
-    ##################################################
-    # 5. NTPsec configuration validation
-    ##################################################
-    echo "## 5. NTPsec configuration validation"
-    echo
-
-    echo "\$ systemctl status ntpsec --no-pager"
-    systemctl status ntpsec --no-pager 2>&1 || echo "[WARN] ntpsec service status check failed"
-    echo
-
-    echo "\$ ntpq -p"
-    ntpq -p 2>&1 || echo "[WARN] ntpq -p execution failed (NTP synchronization may not have occurred)."
-    echo
-
-    ##################################################
-    # 5.5. SR-IOV driver (iavf/i40evf) validation
-    ##################################################
-    echo "## 5.5. SR-IOV driver (iavf/i40evf) validation"
-    echo
-
-    echo "\$ lsmod | grep -E '^(iavf|i40evf)\\b'"
-    lsmod | grep -E '^(iavf|i40evf)\b' 2>&1 || echo "[WARN] SR-IOV driver modules (iavf/i40evf) are not loaded."
-    echo
-
-    echo "\$ modinfo iavf 2>/dev/null | head -20"
-    modinfo iavf 2>/dev/null | head -20 2>&1 || echo "[INFO] iavf module info not available (module may not be installed)."
-    echo
-
-    echo "\$ modinfo i40evf 2>/dev/null | head -20"
-    modinfo i40evf 2>/dev/null | head -20 2>&1 || echo "[INFO] i40evf module info not available (module may not be installed)."
-    echo
-
-    echo "\$ lspci | grep -E 'Virtual Function|Adaptive Virtual'"
-    lspci | grep -E 'Virtual Function|Adaptive Virtual' 2>&1 || echo "[INFO] No SR-IOV Virtual Function devices detected (this is normal if SR-IOV is not configured or VFs are not created)."
-    echo
-
-    ##################################################
-    # 6. LVM / filesystem / mount validation
-    ##################################################
-    echo "## 6. LVM / filesystem / mount validation"
-    echo
-
-    echo "\$ pvs"
-    pvs 2>&1 || echo "[WARN] pvs execution failed"
-    echo
-
-    echo "\$ vgs"
-    vgs 2>&1 || echo "[WARN] vgs execution failed"
-    echo
-
-    echo "\$ lvs"
-    lvs 2>&1 || echo "[WARN] lvs execution failed"
-    echo
-
-    echo "\$ lsblk"
-    lsblk 2>&1 || echo "[WARN] lsblk execution failed"
-    echo
-
-    echo "\$ df -h | grep -E '/stellar'"
-    df -h | grep -E '/stellar' 2>&1 || echo "[INFO] /stellar path not yet mounted."
-    echo
-
-    echo "\$ grep -E 'lv_dl_root|lv_da_root' /etc/fstab"
-    grep -E 'lv_dl_root|lv_da_root' /etc/fstab 2>&1 || echo "[WARN] /etc/fstab does not have lv_dl_root / lv_da_root entries."
-    echo
-
-    ##################################################
-    # 7. libvirt hooks / OOM recovery script / cron validation
-    ##################################################
-    echo "## 7. libvirt hooks / OOM recovery script / cron validation"
-    echo
-
-    echo "\$ ls -l /etc/libvirt/hooks"
-    ls -l /etc/libvirt/hooks 2>&1 || echo "[WARN] Cannot check /etc/libvirt/hooks directory."
-    echo
-
-    echo "\$ sed -n '1,120p' /etc/libvirt/hooks/network"
-    sed -n '1,120p' /etc/libvirt/hooks/network 2>&1 || echo "[INFO] /etc/libvirt/hooks/network file does not exist."
-    echo
-
-    echo "\$ sed -n '1,160p' /etc/libvirt/hooks/qemu"
-    sed -n '1,160p' /etc/libvirt/hooks/qemu 2>&1 || echo "[INFO] /etc/libvirt/hooks/qemu file does not exist."
-    echo
-
-    echo "\$ ls -l /usr/bin/last_known_good_pid /usr/bin/check_vm_state"
-    ls -l /usr/bin/last_known_good_pid /usr/bin/check_vm_state 2>&1 || echo "[WARN] last_known_good_pid or check_vm_state script does not exist."
-    echo
-
-    echo "\$ crontab -l"
-    crontab -l 2>&1 || echo "[INFO] root crontab is empty or not accessible."
-    echo
-
-
-    ##################################################
-    # 8. VM deployment status / SR-IOV / CPU Affinity / disk validation
-    ##################################################
-    echo "## 8. VM deployment status / SR-IOV / CPU Affinity / disk validation"
-    echo
-
-    echo "\$ virsh list --all"
-    virsh list --all 2>&1 || echo "[WARN] virsh list --all execution failed"
-    echo
-
-    echo "\$ virsh dominfo dl-master"
-    virsh dominfo dl-master 2>&1 || echo "[WARN] Could not get dl-master domain information."
-    echo
-
-    echo "\$ virsh dominfo da-master"
-    virsh dominfo da-master 2>&1 || echo "[WARN] Could not get da-master domain information."
-    echo
-
-    echo "\$ virsh domblklist dl-master"
-    virsh domblklist dl-master 2>&1 || echo "[WARN] dl-master block device list check failed"
-    echo
-
-    echo "\$ virsh domblklist da-master"
-    virsh domblklist da-master 2>&1 || echo "[WARN] da-master block device list check failed"
-    echo
-
-    echo "\$ virsh dumpxml dl-master | egrep 'cputune|numatune|hostdev'"
-    virsh dumpxml dl-master 2>/dev/null | egrep 'cputune|numatune|hostdev' 2>&1 || echo "[INFO] dl-master XML does not show cputune/numatune/hostdev blocks."
-    echo
-
-    echo "\$ virsh dumpxml da-master | egrep 'cputune|numatune|hostdev'"
-    virsh dumpxml da-master 2>/dev/null | egrep 'cputune|numatune|hostdev' 2>&1 || echo "[INFO] da-master XML does not show cputune/numatune/hostdev blocks."
-    echo
-
-    echo "\$ lspci | grep -E 'Virtual Function|Adaptive Virtual|Ethernet'"
-    lspci | grep -E 'Virtual Function|Adaptive Virtual|Ethernet' 2>&1 || echo "[WARN] SR-IOV VF or NIC-related PCI devices not visible."
-    echo
-
-    ##################################################
-    # 9. NFS backup (DP configuration) — STEP 14
-    ##################################################
-    echo "## 9. NFS backup (DP configuration) validation"
-    echo
-
-    echo "\$ dpkg -s nfs-kernel-server"
-    dpkg -s nfs-kernel-server 2>&1 || echo "[INFO] nfs-kernel-server not installed."
-    echo
-
-    echo "\$ systemctl status nfs-server --no-pager"
-    systemctl status nfs-server --no-pager 2>&1 || echo "[WARN] nfs-server status check failed"
-    echo
-
-    echo "\$ test -d ${nfs_edir} && stat -c '%n %U:%G %a' ${nfs_edir}"
-    if [[ -d "${nfs_edir}" ]]; then
-      stat -c '%n %U:%G %a' "${nfs_edir}" 2>&1
-    else
-      echo "[INFO] ${nfs_edir} does not exist."
-    fi
-    echo
-
-    echo "\$ grep -n 'XDR_NFS_BACKUP_' /etc/exports"
-    grep -n 'XDR_NFS_BACKUP_' /etc/exports 2>&1 || echo "[INFO] No XDR NFS backup markers in /etc/exports."
-    echo
-
-    echo "\$ exportfs -v"
-    exportfs -v 2>&1 || echo "[WARN] exportfs -v failed"
-    echo
-
-    echo ""
-    echo "--- Interpreted checks (NFS backup) ---"
-    local nfs_i_err=0 nfs_i_warn=0
-    if dpkg -s nfs-kernel-server >/dev/null 2>&1 && dpkg -s nfs-kernel-server 2>/dev/null | grep -q '^Status: install ok installed'; then
-      echo "[OK] nfs-kernel-server package is installed"
-    else
-      echo "[WARN] nfs-kernel-server package is not installed (STEP 14 not applied or package removed)"
-      nfs_i_warn=1
-    fi
-    if systemctl is-active --quiet nfs-server 2>/dev/null; then
-      echo "[OK] nfs-server service is active"
-    else
-      echo "[ERROR] nfs-server service is not active"
-      nfs_i_err=1
-    fi
-    if [[ -d "${nfs_edir}" ]]; then
-      echo "[OK] ${nfs_edir} directory exists"
-      local nfs_stat_u nfs_stat_m
-      nfs_stat_u=$(stat -c '%U:%G' "${nfs_edir}" 2>/dev/null || echo "unknown")
-      nfs_stat_m=$(stat -c '%a' "${nfs_edir}" 2>/dev/null || echo "")
-      if [[ "${nfs_stat_u}" == "stellar:stellar" ]]; then
-        echo "[OK] ${nfs_edir} ownership is stellar:stellar"
-      else
-        echo "[ERROR] ${nfs_edir} ownership is ${nfs_stat_u} (expected stellar:stellar)"
-        nfs_i_err=1
-      fi
-      if [[ "${nfs_stat_m}" == "755" ]]; then
-        echo "[OK] ${nfs_edir} mode is 755"
-      else
-        echo "[WARN] ${nfs_edir} mode is ${nfs_stat_m} (expected 755)"
-        nfs_i_warn=1
-      fi
-    else
-      echo "[ERROR] ${nfs_edir} directory does not exist"
-      nfs_i_err=1
-    fi
-    if [[ -f /etc/exports ]] && grep -q 'XDR_NFS_BACKUP_BEGIN' /etc/exports && grep -q 'XDR_NFS_BACKUP_END' /etc/exports; then
-      echo "[OK] /etc/exports contains XDR NFS backup marker block"
-    else
-      echo "[ERROR] /etc/exports does not contain the XDR NFS backup marker block"
-      nfs_i_err=1
-    fi
-    set +e
-    local nfs_expfs_try=""
-    nfs_expfs_try=$(exportfs -v 2>&1)
-    local nfs_expfs_rc=$?
-    set -e
-    if [[ ${nfs_expfs_rc} -eq 0 ]] && echo "${nfs_expfs_try}" | grep -qF "${nfs_edir}"; then
-      echo "[OK] exportfs -v output includes ${nfs_edir}"
-    else
-      echo "[WARN] exportfs -v does not list ${nfs_edir} or exportfs failed"
-      nfs_i_warn=1
-    fi
-    local nfs_unmanaged_cnt
-    nfs_unmanaged_cnt=$(xdr_nfs_unmanaged_export_line_count "${nfs_edir}")
-    if [[ "${nfs_unmanaged_cnt}" -eq 0 ]]; then
-      echo "[OK] No unmanaged ${nfs_edir} export lines outside XDR marker block"
-    else
-      echo "[WARN] Unmanaged ${nfs_edir} export entries exist outside XDR marker block (${nfs_unmanaged_cnt} line(s))"
-      nfs_i_warn=1
-    fi
-    if [[ "${nfs_i_err}" -gt 0 ]]; then
-      echo "[INFO] NFS backup interpreted summary: [ERROR] NFS backup configuration is invalid"
-    elif [[ "${nfs_i_warn}" -gt 0 ]]; then
-      echo "[INFO] NFS backup interpreted summary: [WARN] NFS backup configuration has non-fatal issues"
-    else
-      echo "[INFO] NFS backup interpreted summary: [OK] NFS backup configuration is valid"
-    fi
-    echo ""
-
-    echo
-    echo "========================================"
-    echo " Full configuration validation completed"
-    echo "========================================"
-    echo "[INFO] Validation completed. Exiting the viewer returns you to the shell/menu; it does not indicate a script crash."
-    echo
-
-  } > "${tmp_file}"
-
-  mkdir -p "${STATE_DIR}"
-  {
-    echo ""
-    echo "=================================================="
-    echo "[VALIDATION RUN] $(date '+%Y-%m-%d %H:%M:%S')"
-    echo "=================================================="
-    cat "${tmp_file}"
-    echo ""
-  } >> "${STATE_DIR}/xdr_validation.log"
-
-  echo "[DEBUG] Validation log saved to ${STATE_DIR}/xdr_validation.log" >&2
-
-  # Re-enable set -e
-  set -e
-
-  # 1) Generate summary text
-  local summary
-  summary=$(build_validation_summary "${tmp_file}")
-
-  # 2) Save summary to temporary file for scrollable textbox
-  local summary_file="/tmp/xdr_validation_summary_$(date '+%Y%m%d-%H%M%S').txt"
-  echo "${summary}" > "${summary_file}"
-
-  # 3) Show summary in scrollable textbox (so user can see all ERROR and WARN messages)
-  show_textbox "Full Configuration Validation Summary" "${summary_file}"
-
-  # 4) Ask if user wants to view detailed log
-  local view_detail_msg
-  view_detail_msg=$(center_message "Do you want to view the detailed validation log?\n\nThis will show all command outputs and detailed information.")
-  
-  # Temporarily disable set -e to handle cancel gracefully
-  set +e
-  whiptail_yesno "View Detailed Log" "${view_detail_msg}"
-  local view_rc=$?
-  set -e
-  
-  if [[ ${view_rc} -eq 0 ]]; then
-    # 5) Show full validation log in detail using less
-    show_paged "Full Configuration Validation Results (Detailed Log)" "${tmp_file}"
-  fi
-
-  # Clean up temporary summary file
-  rm -f "${summary_file}"
-
-  # Post-viewer UX: explicit confirmation before returning to main menu (not a script exit)
-  local post_validation_msg
-  post_validation_msg=$'Full configuration validation has completed successfully.\n\nYou are now returning to the main menu.\n\n(This is not a script exit.)'
-  if command -v whiptail >/dev/null 2>&1; then
-    whiptail_msgbox "Validation Completed" "${post_validation_msg}" 14 75
-  else
-    echo ""
-    echo "[INFO] Validation complete. Press ENTER to return to main menu."
-    read -r
-  fi
-
-  set -e
-  echo "[DEBUG] menu_full_validation completed, returning to main menu" >&2
-  return 0
-}
 
 
 #######################################
@@ -15287,7 +14807,7 @@ menu_auto_continue_from_state() {
   then
     # No / Cancel → cancel auto continue, return to main menu (not an error)
     log "User canceled auto continue."
-    return 0
+    return 2
   fi
 
   local i
@@ -15345,12 +14865,12 @@ main_menu() {
         choice=$(whiptail --title "XDR Installer Main Menu" \
           --menu "${centered_msg}" \
           "${menu_height}" "${menu_width}" "${menu_list_height}" \
-          "1" "Auto execute all steps (continue from next step based on current state)" \
-          "2" "Select and run specific step only" \
-          "3" "Configuration (DRY_RUN, DP_VERSION, etc.)" \
-          "4" "Full configuration validation" \
-          "5" "Script usage guide" \
-          "6" "Exit" \
+          "1" "Continue installation" \
+          "2" "Run a selected step" \
+          "3" "Configure installer settings" \
+          "4" "Full configuration validation (read-only)" \
+          "5" "View the installation guide" \
+          "6" "View the installation log" \
 		  3>&1 1>&2 2>&3)
         local menu_rc=$?
         set -e
