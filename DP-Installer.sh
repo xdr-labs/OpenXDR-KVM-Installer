@@ -3111,9 +3111,9 @@ step01_copy_menu_with_clipped_descriptions() {
 find_if_by_pci() {
   local pci="$1"
   [[ -z "$pci" ]] && { echo ""; return 0; }
-  
+
   pci="$(normalize_pci "$pci")"
-  
+
   local iface name iface_pci
   for iface in /sys/class/net/*; do
     name="$(basename "$iface")"
@@ -10689,7 +10689,7 @@ step_09_dp_download() {
     whiptail_yesno "STEP 09 - reuse local qcow2" "${msg}"
     local reuse_rc=$?
     set -e
-    
+
     if [[ ${reuse_rc} -eq 0 ]]; then
       use_local_qcow=1
       log "[STEP 09] User chose to use local qcow2 file (${local_qcow})."
@@ -11808,7 +11808,7 @@ Execute virt_deploy_uvp_centos.sh with the above settings?"
     whiptail_yesno "STEP 11 - DA Deployment" "${SUMMARY}"
     local confirm_rc=$?
     set -e
-    
+
     if [[ ${confirm_rc} -ne 0 ]]; then
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] [STEP 11] User canceled DA-master deploy."
         return 2  # Return 2 to indicate cancellation
@@ -11937,11 +11937,11 @@ step_12_bridge_attach_legacy() {
     fi
 
     local _DRY="${DRY_RUN:-0}"
-    
+
     # Auto-detect VM names: if DL_HOSTNAME/DL_VM_NAME not set, look in virsh list
     local DL_VM="${DL_HOSTNAME:-${DL_VM_NAME:-}}"
     local DA_VM="${DA_HOSTNAME:-${DA_VM_NAME:-}}"
-    
+
     # Auto-detect DL_VM
     if [[ -z "${DL_VM}" ]]; then
         log "[STEP 12 Bridge] DL_HOSTNAME/DL_VM_NAME not set, auto-detecting DL VM from virsh list"
@@ -12582,14 +12582,14 @@ step_12_sriov_cpu_affinity() {
    local ver="${DP_VERSION:-}"
     # Sanitize DP_VERSION: remove quotes and whitespace
     ver="$(echo "$ver" | tr -d '\"' | xargs)"
-    
+
     # Validate DP_VERSION: if empty or invalid, abort to prevent legacy step execution
     if [[ -z "${ver}" ]]; then
       log "[ERROR] DP_VERSION is empty or invalid: '${DP_VERSION}' -> cannot select correct Step 12 logic"
       whiptail_msgbox "STEP 12 - Configuration Error" "DP_VERSION is not set.\nSet it in Settings and rerun." 12 70
       return 1
     fi
-    
+
     # Compare version (after sanitization)
     if version_ge "${ver}" "6.2.1"; then
       step_12_sriov_cpu_affinity_v621
