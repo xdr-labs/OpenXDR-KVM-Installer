@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Offline regression checks; never source installer entrypoints or change the host."""
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+FILES = ("DP-Installer.sh", "AIO-Sensor-Installer.sh", "Sensor-Installer.sh")
+contents = {name: (ROOT / name).read_text() for name in FILES}
+
+def fn(source, name):
+    m = re.search(r"(?m)^" + re.escape(name) + r"\(\) \{$", source)
+    assert m, f"function not found: {name}"
+    end = source.find("\n}\n", m.start())
+    assert end >= 0, f"unterminated function: {name}"
+    return source[m.start():end + 3]
+
+def bash(source):
+    p = subprocess.run(["bash", "-c", "set -euo pipefail\n" + source],
+                       capture_output=True, text=True, timeout=10)
+    assert p.returncode == 0, f"Bash error: {p.stderr}; output={p.stdout}"
+
+for filename, source in contents.items():
+    subprocess.run(["bash", "-n", str(ROOT / filename)], check=True, timeout=10)
+    assert "set -euo pipefail" in source
+    assert "installer_vm_budget_check()" in source
+    mock_host = """
+log() { :; }
+getconf() { echo 96; }
+awk() { if [[ "$*" == *'/proc/meminfo'* ]]; then echo 256; else command awk "$@"; fi; }
+"""
+    bash(mock_host + fn(source, "installer_host_budget") + fn(source, "installer_vm_budget_check") + """
+installer_vm_budget_check test 42 136 46 80
+! installer_vm_budget_check test 48 150 48 80
+! installer_vm_budget_check test 42 136 46 100
+! installer_vm_budget_check test 0 8
+! installer_vm_budget_check test '1; touch /tmp/bad' 4
+! installer_vm_budget_check test 08 4
+""")
+    print("PASS", filename, "syntax, host resource budget and bad-input rejection")
+
+dp = contents["DP-Installer.sh"]
+aio = contents["AIO-Sensor-Installer.sh"]
+sensor = contents["Sensor-Installer.sh"]
+
+bash(fn(dp, "dp_partition_path") + """
+[[ $(dp_partition_path /dev/sda) == /dev/sda1 ]]
+[[ $(dp_partition_path /dev/nvme0n1) == /dev/nvme0n1p1 ]]
+[[ $(dp_partition_path /dev/mmcblk0) == /dev/mmcblk0p1 ]]
+! dp_partition_path '/dev/bad;name'
+""")
+storage=fn(dp,"dp_storage_preflight")
+assert "protected.intersection(selected)" in storage
+assert "selected disk belongs to OS ancestry/VG" in storage
+assert "vg_dl spans an unselected PV" in storage
+assert "mounted data device" in storage
+assert "unrelated VG" in storage
+assert "unrelated VM exists" in storage
+assert fn(dp,"step_07_lvm_storage").count("dp_storage_preflight ") == 2
+print("PASS DP storage: NVMe naming, disk identity and LVM fail-closed")
+
+assert "disk_first_partition_path()" in aio
+assert 'elif ! sudo pvremove -y "${pv}"' in aio
+assert "[DRY-RUN] VG expansion simulated" in aio
+assert "numa_default_vm_vcpus" in aio
+assert "numa_validate_guest_request" in aio
+assert "existing AIO VM is present" in aio
+assert aio.index("This operation is IRREVERSIBLE.") < aio.index("If an existing AIO VM is present")
+print("PASS AIO: retains current NUMA policy, safe PV removal and VM cleanup ordering")
+
+assert "-o vg_free" in sensor
+assert "STEP 07] Existing Sensor VM preserved" in sensor
+assert "installer_download_validated()" in sensor
+assert "installer_same_device()" in sensor
+assert "validate_sensor_qcow2_candidate" in sensor
+assert "Sensor VM disk" in sensor
+assert "return 2" in sensor
+assert "dpkg-query -W" in sensor
+assert "Root filesystem is not on an identifiable LVM VG" in sensor
+print("PASS Sensor: real VG free extents, image source, mount identity and cancel state")
+
+with tempfile.TemporaryDirectory() as td:
+    valid = Path(td) / "aella-modular-ds-6.5.0.qcow2"
+    invalid = Path(td) / "aella-dataprocessor-6.5.0.qcow2"
+    valid.write_bytes(b"QFI\xfb" + bytes(2 * 1024 * 1024))
+    invalid.write_bytes(valid.read_bytes())
+    mock = """
+qemu-img() { printf 'image: mock\\nfile format: qcow2\\nvirtual size: 350 GiB\\n'; }
+"""
+    bash(mock + fn(sensor, "validate_qcow2_image") +
+         fn(sensor, "validate_sensor_qcow2_candidate") +
+         f"""
+validate_sensor_qcow2_candidate '{valid}' 6.5.0
+! validate_sensor_qcow2_candidate '{invalid}' 6.5.0
+! validate_sensor_qcow2_candidate '{valid}' 6.4.9
+""")
+print("INSTALLER_CONSISTENCY_REGRESSION=PASS")
+
+# Exercise the VG/PV scope check with wholly synthetic inventory output.
+for filename, source in contents.items():
+    bash('log() { :; }\n' + fn(source, 'installer_verify_pv_scope') + r'''
+report=$'/dev/sdb1|vg_dl\n/dev/sdc1|vg_dl\n/dev/sde1|vg_other'
+installer_verify_pv_scope '/dev/sdb1 /dev/sdc1' "$report" 'ubuntu-vg'
+! installer_verify_pv_scope '/dev/sdb1' "$report" 'ubuntu-vg'
+! installer_verify_pv_scope '/dev/sdb1 /dev/sdc1' '/dev/sdb1|ubuntu-vg' 'ubuntu-vg'
+''')
+    bash('''
+LOG_FILE=$(mktemp)
+trap 'rm -f "$LOG_FILE"' EXIT
+DRY_RUN=1
+STEP01_LINK_SCAN_REAL=1
+log() { :; }
+modified=0
+mark_modified() { modified=1; }
+''' + fn(source,'run_cmd') + fn(source,'run_cmd_linkscan') + r'''
+run_cmd_linkscan mark_modified
+[[ "$modified" == 0 ]]
+DRY_RUN=0
+if run_cmd 'false'; then exit 77; fi
+''')
+    print('PASS',filename,'PV membership, DRY_RUN link scan, real command failure')
+
+for name in ('step_10_dl_master_deploy_v621', 'step_11_da_master_deploy_v621',
+             'step_10_dl_master_deploy', 'step_11_da_master_deploy'):
+    source = fn(dp,name)
+    assert source.index("dp_deploy_preflight ") < source.index("local -a cluster_vms")
+    assert source.index("confirm_destroy_vm_batch ") < source.index("cleanup_dl_da_vm_and_images ")
+    assert source.count("dp_deploy_preflight ") == 2
+    assert source.index("cleanup_dl_da_vm_and_images ") < source.index('"${deploy_args[@]}"')
+    assert 'eval "${CMD}"' not in source
+for source,functions in ((aio,('step_09_aio_deploy','step_11_sensor_deploy')),
+                         (sensor,('step_08_sensor_deploy',))):
+    for name in functions:
+        body=fn(source,name)
+        assert body.index('installer_vm_budget_check') < body.index('if ! confirm_destroy_vm')
+
+# The 3 STEP 07 implementations fail closed instead of silently guessing storage.
+assert fn(dp,"step_07_lvm_storage").count("dp_storage_preflight ") == 2
+assert aio.count('installer_verify_wipe_scope "${DATA_SSD_LIST}"') == 1
+assert sensor.count('installer_verify_pv_scope()') == 1
+assert aio.count('[DRY-RUN] VG expansion simulated') == 1
+assert sensor.count('[DRY-RUN] VG expansion simulated') == 1
+print('PASS deployment ordering and mixed-disk fail-closed safety gates')
+print('INSTALLER_FULL_CONSISTENCY=PASS')
+
+# Broadcom boot timing: simulate the sysfs state machine, never touch host PCI.
+vf_helpers = '\n'.join(fn(dp, n) for n in (
+    'dp_cluster_pf_path', 'dp_validate_pf_capacity', 'dp_cluster_vfs',
+    'dp_cluster_prepare_vfs', 'dp_cluster_vf_postup'))
+bash(vf_helpers + r'''
+log() { :; }
+t=$(mktemp -d); trap 'rm -rf -- "$t"' EXIT
+pf="$t/bus/pci/devices/0000:5c:00.1"
+mkdir -p "$pf" "$t/class/net/cltr0" "$t/bus/pci/devices/0000:5c:00.0"
+ln -s "$pf" "$t/class/net/cltr0/device"
+printf '8\n' > "$pf/sriov_totalvfs"
+printf '0\n' > "$pf/sriov_numvfs"
+printf '0x1002\n' > "$t/class/net/cltr0/flags"
+CLTR0_NIC_PCI=0000:5c:00.1
+CLTR0_NIC_EFFECTIVE=cltr0
+CLUSTER_NIC_TYPE=SRIOV
+DRY_RUN=0
+# Mock only the asynchronous kernel enumeration, not the VF count writes.
+dp_cluster_vfs() { [[ "$(cat "$pf/sriov_numvfs")" -ge 2 ]]; }
+if dp_cluster_prepare_vfs "$t"; then exit 41; fi
+[[ "$(cat "$pf/sriov_numvfs")" == 0 ]]
+printf '0x1003\n' > "$t/class/net/cltr0/flags"
+DRY_RUN=1
+if dp_cluster_prepare_vfs "$t"; then exit 42; fi
+[[ "$(cat "$pf/sriov_numvfs")" == 0 ]]
+DRY_RUN=0
+CLUSTER_NIC_TYPE=BRIDGE
+if dp_cluster_prepare_vfs "$t"; then exit 43; fi
+[[ "$(cat "$pf/sriov_numvfs")" == 0 ]]
+CLUSTER_NIC_TYPE=SRIOV
+dp_cluster_prepare_vfs "$t"
+[[ "$(cat "$pf/sriov_numvfs")" == 2 ]]
+dp_cluster_prepare_vfs "$t"
+printf '4\n' > "$pf/sriov_numvfs"
+dp_cluster_prepare_vfs "$t"
+[[ "$(cat "$pf/sriov_numvfs")" == 4 ]]
+printf '1\n' > "$pf/sriov_numvfs"
+if dp_cluster_prepare_vfs "$t"; then exit 44; fi
+[[ "$(cat "$pf/sriov_numvfs")" == 1 ]]
+printf '0\n' > "$pf/sriov_numvfs"
+ln -s "$pf" "$pf/virtfn1"
+if dp_cluster_prepare_vfs "$t"; then exit 45; fi
+[[ "$(cat "$pf/sriov_numvfs")" == 0 ]]
+rm "$pf/virtfn1"
+ln -sfn "$t/bus/pci/devices/0000:5c:00.0" "$t/class/net/cltr0/device"
+if dp_cluster_prepare_vfs "$t"; then exit 46; fi
+[[ "$(cat "$pf/sriov_numvfs")" == 0 ]]
+''')
+# Run the emitted boot command against a simulated sysfs; the ip stub models UP.
+bash(vf_helpers + r'''
+t=$(mktemp -d); trap 'rm -rf -- "$t"' EXIT
+pf="$t/bus/pci/devices/0000:5c:00.1"
+mkdir -p "$pf" "$t/class/net/cltr0" "$t/bin"
+ln -s "$pf" "$t/class/net/cltr0/device"
+echo 8 > "$pf/sriov_totalvfs"; echo 0 > "$pf/sriov_numvfs"
+printf '#!/bin/sh\n[ "$*" = "link set dev cltr0 up" ]\n' > "$t/bin/ip"
+chmod +x "$t/bin/ip"; export PATH="$t/bin:$PATH"
+line=$(dp_cluster_vf_postup 0000:5c:00.1 2)
+cmd=${line#*post-up }
+cmd=${cmd//\/sys/$t}
+bash -n <<< "$cmd"
+bash -c "$cmd"
+[[ "$(cat "$pf/sriov_numvfs")" == 2 ]]
+echo 4 > "$pf/sriov_numvfs"; bash -c "$cmd"
+[[ "$(cat "$pf/sriov_numvfs")" == 4 ]]
+echo 1 > "$pf/sriov_numvfs"
+if bash -c "$cmd"; then exit 47; fi
+[[ "$(cat "$pf/sriov_numvfs")" == 1 ]]
+if dp_cluster_vf_postup '0000:5c:00.1;bad' 2; then exit 48; fi
+''')
+for name in ('step_12_sriov_cpu_affinity_v621','step_12_sriov_cpu_affinity'):
+    body=fn(dp,name)
+    assert body.index('allow-empty') < body.index('STEP 12 Execution Confirmation')
+    assert body.index('STEP 12 Execution Confirmation') < body.index('dp_cluster_prepare_vfs')
+    assert body.index('dp_cluster_prepare_vfs') < body.index('dp_cluster_persist_vfs') < body.index('virsh shutdown')
+    assert 'dp_cluster_vfs || true' not in body
+assert 'dp_cluster_vf_postup' in fn(dp,'step_03_nic_ifupdown')
+assert 'ATTR{device/sriov_numvfs}' not in fn(dp,'step_03_nic_ifupdown')
+print('PASS SR-IOV PF UP sequencing, zero-only creation, existing VF preservation, bridge/DRY_RUN/identity guards and boot command')
+
+# Exercise the actual strict VF topology check, including shared IOMMU groups.
+bash(vf_helpers + r'''
+t=$(mktemp -d); trap 'rm -rf -- "$t"' EXIT
+pf="$t/bus/pci/devices/0000:5c:00.1"
+mkdir -p "$pf"
+echo 8 > "$pf/sriov_totalvfs"
+CLTR0_NIC_PCI=0000:5c:00.1
+for i in 0 1; do
+    vf="$t/bus/pci/devices/0000:5c:03.$i"
+    group="$t/groups/$i"
+    mkdir -p "$vf" "$group/devices"
+    ln -s "$vf" "$pf/virtfn$i"
+    ln -s "$pf" "$vf/physfn"
+    ln -s "$group" "$vf/iommu_group"
+    ln -s "$vf" "$group/devices/${vf##*/}"
+done
+[[ "$(dp_cluster_vfs "$t")" == $'0000:5c:03.0\n0000:5c:03.1' ]]
+ln -s "$pf" "$t/groups/1/devices/${pf##*/}"
+if dp_cluster_vfs "$t"; then exit 49; fi
+''')
+# Persistence fixture uses a temporary tree and substitutes the fixture owner
+# only; the real installer checks root ownership and the exact legacy stanza.
+persist = fn(dp, 'dp_cluster_persist_vfs').replace(
+    '/etc/network/interfaces.d/', '$t/').replace(
+    '== 0:0:1', '== "$(id -u):$(id -g):1"')
+bash(vf_helpers + '\n' + persist + r'''
+log() { :; }
+t=$(mktemp -d); trap 'rm -rf -- "$t"' EXIT
+fixture_pf="$t/pf/0000:5c:00.1"; mkdir -p "$fixture_pf"
+dp_cluster_pf_path() { printf '%s\n' "$fixture_pf"; }
+DRY_RUN=0; CLUSTER_NIC_TYPE=SRIOV
+cfg="$t/00-cltr0.cfg"
+printf 'auto cltr0\niface cltr0 inet manual\n' > "$cfg"
+chmod 600 "$cfg"
+dp_cluster_persist_vfs
+grep -q 'post-up /bin/sh -ec' "$cfg"
+[[ "$(stat -c %a "$cfg")" == 600 ]]
+before=$(sha256sum "$cfg")
+dp_cluster_persist_vfs
+[[ "$(sha256sum "$cfg")" == "$before" ]]
+echo '# local custom config' >> "$cfg"
+before=$(sha256sum "$cfg")
+if dp_cluster_persist_vfs; then exit 50; fi
+[[ "$(sha256sum "$cfg")" == "$before" ]]
+''')
+print('PASS strict VF IOMMU isolation and scoped, idempotent persistence')
+
+# Redeployment uses the original XML-backed disk after a VM rename and an
+# absolute deploy-script path even when the working directory changes.
+bash(fn(dp,'dp_resolve_deploy_script') + r'''
+t=$(mktemp -d); trap 'rm -rf -- "$t"' EXIT
+cd "$t"; printf '#!/bin/bash\necho ok\n' > deploy.sh
+p=$(dp_resolve_deploy_script ./deploy.sh)
+mkdir images; cd images
+[[ "$(bash "$p")" == ok ]]
+ln -s "$p" linked
+if dp_resolve_deploy_script linked; then exit 51; fi
+''')
+import os
+import xml.etree.ElementTree as ET
+artifact_py=fn(dp,'dp_vm_artifact_manifest').split("<<'DP_ARTIFACT_PY'\n",1)[1].split('\nDP_ARTIFACT_PY',1)[0]
+ns={}
+exec(compile(artifact_py.rsplit('\ntry:\n    files, directory = manifest',1)[0],'<artifact-manifest>','exec'),ns)
+with tempfile.TemporaryDirectory(prefix='dp-rename-artifacts-') as temp:
+    base=Path(temp)/'images'; directory=base/'dl-master'; directory.mkdir(parents=True)
+    disk=directory/'dl-master.raw'; disk.write_bytes(b'disk')
+    companion=directory/'dl-master.xml'; companion.write_text('xml')
+    def xml(path):
+        x=ET.Element('domain'); ds=ET.SubElement(x,'devices'); d=ET.SubElement(ds,'disk',device='disk',type='file')
+        ET.SubElement(d,'target',dev='vda'); ET.SubElement(d,'source',file=str(path))
+        return x
+    foreign=base/'foreign.raw'; foreign.write_bytes(b'other')
+    roots={'dl-worker1':disk,'da-master':foreign}
+    def vir(*args):
+        if args[0]=='list': return '\n'.join(roots)
+        if args[0]=='domstate': return 'shut off'
+        return ET.tostring(xml(roots[args[1]]),encoding='unicode')
+    ns['vir']=vir
+    files, folder=ns['manifest']('dl-worker1',temp)
+    assert set(files)=={disk,companion} and folder==directory
+    def reject():
+        try: ns['manifest']('dl-worker1',temp)
+        except (ValueError,OSError): return
+        raise AssertionError('unsafe artifact accepted')
+    roots['da-master']=disk; reject(); roots['da-master']=foreign
+    rogue=directory/'foreign.txt'; rogue.write_text('x'); reject(); rogue.unlink()
+    rogue=base/'hardlink'; os.link(disk,rogue); reject(); rogue.unlink()
+    companion.unlink(); companion.symlink_to(foreign); reject(); companion.unlink()
+    companion.write_text('xml')
+    assert disk.exists() and foreign.exists()
+for name in ('step_10_dl_master_deploy_v621','step_11_da_master_deploy_v621','step_10_dl_master_deploy','step_11_da_master_deploy'):
+    body=fn(dp,name)
+    assert body.index('dp_resolve_deploy_script') < body.index('dp_deploy_preflight')
+assert 'dp_vm_artifact_manifest' in fn(dp,'dp_deploy_preflight')
+assert 'dp_vm_artifact_manifest' in fn(dp,'cleanup_dl_da_vm_and_images')
+print('PASS P1 absolute deploy path and renamed XML-backed disk manifest, shared/foreign/linked artifact refusal')

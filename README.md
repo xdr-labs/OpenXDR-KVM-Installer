@@ -87,6 +87,28 @@ DRY_RUN=0
 
 and execute the required steps.
 
+## Optional DP STEP 14: MinIO S3 backup storage
+
+For new x86-64 KVM hosts, STEP 14 automatically downloads MinIO and mc from official GitHub release assets, verifies pinned SHA-256 checksums, installs and configures MinIO. Internet access to GitHub is required. The installer uses HTTP only; no TLS certificates are required.
+
+Select STEP 14, choose the private IPv4 address reachable by the DP nodes, bucket (default stellar-backup) and region (default us-east-1). Use http://<host-ip>:9000 as the S3 endpoint; the console is disabled and bound to loopback. Prepare sufficient storage at /stellar-backup (prefer a dedicated empty mount; at least 10 GiB free). Keep network access restricted. HTTP is only for isolated trusted networks.
+
+The installer generates separate admin and bucket-scoped DP credentials, enables xdr-minio.service and tests LIST/PUT/GET/DELETE. On completion, run `cat /etc/xdr-minio/connection.txt` locally as root to view the connection fields; do not share its contents. In a supported DP release, add the general_s3 destination under System > Data Management > Snapshot Storage Configuration with Mode Backup/Restore. Verify the DP connection and a real backup separately. See [Stellar Cyber 6.6.x general S3 configuration](https://docs.stellarcyber.ai/6.6.x/Configure/DP/Data-Mgmt/Storage-External-S3-General-Config.htm).
+
+After changing the KVM host management IP, run STEP 14 again. The existing MinIO installation is detected automatically. Enter the new private management IP already assigned to the host, finish backup/download jobs, and confirm the service restart. The bucket, credentials and stored backups remain unchanged. Check `cat /etc/xdr-minio/connection.txt` and update the Endpoint URL in DP and the laptop S3 client. No new binary download is needed.
+
+To export a backup to a laptop, use a compatible MinIO Client (mc) on a trusted network with access to TCP 9000. Prefer a dedicated read-only S3 account with ListBucket/GetObject for downloads. For an authorized test, the existing DP credentials can be used but also permit writes and deletes. Keep keys private and avoid saving them in shell history. After the DP backup completes, pause all repository writes and retention/deletion operations, then download the entire bucket into a new empty local directory:
+
+```bash
+mc alias set stellar http://<host-ip>:9000 <access-key> <secret-key> --path on
+mc ls stellar/stellar-backup
+mc mirror stellar/stellar-backup ./stellar-backup
+```
+
+Replace the placeholders and bucket if customized. Use the full repository, not individual snapshot objects; verify the copy and separately test restore. Do not use --remove or copy the MinIO internal disk layout. HTTP is unencrypted; never expose the endpoint to an untrusted network. Remove the local alias after use and protect the downloaded backup.
+
+This is a fresh-install workflow, not an upgrade/reconfiguration tool. A partial installation requires administrator review before retrying. Host-local storage is not independent disaster recovery storage.
+
 ## Reboot and resume
 
 Some network/kernel steps intentionally require a reboot.
@@ -137,7 +159,7 @@ Stellar Appliance CLI handles supported network, NTPsec, ACL, VM, and system ope
 See:
 
 - https://kvm.xdr.ooo/operations/appliance-cli
-- https://github.com/xdr-labs/Stellar-appliance-cli
+- https://github.com/isoc-labs/Stellar-appliance-cli
 
 ## Documentation
 
@@ -158,7 +180,7 @@ The documentation site is intentionally the detailed reference so this README do
 ## Related projects
 
 - XDR Labs Portal: https://xdr.ooo/
-- Stellar Appliance CLI: https://github.com/xdr-labs/Stellar-appliance-cli
+- Stellar Appliance CLI: https://github.com/isoc-labs/Stellar-appliance-cli
 
 ---
 

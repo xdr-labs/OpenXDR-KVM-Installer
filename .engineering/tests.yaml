@@ -94,3 +94,198 @@ scenarios:
   - AIO binds CPU and memory to node0 and MDS to node1 without partial success
   - DRY_RUN never writes NUMA state and default AIO root LV remains 545GiB
   release_gate: true
+
+- id: INSTALLER-VALIDATION-001
+  cost: cheap
+  estimated_seconds: 15
+  timeout_seconds: 60
+  agent_default: true
+  scope: static
+  name: Three-installer read-only Full Configuration Validation regression
+  level: static
+  domains:
+  - core
+  triggers:
+  - affected
+  - pr
+  platforms:
+  - linux
+  command: python3 tests/installer-validation-regression.py
+  invariants:
+  - Validation menus and evidence statuses are consistent across all three installers
+  - HWE, filesystems, artifacts, VM resources and PCI settings reject false positives
+  - Validation never executes host mutations or exposes ACPS credentials
+  release_gate: true
+- id: INSTALLER-CONSISTENCY-001
+  cost: cheap
+  estimated_seconds: 10
+  timeout_seconds: 60
+  agent_default: true
+  scope: static
+  name: INSTALLER-CONSISTENCY-001 deterministic offline regression
+  level: static
+  domains:
+  - core
+  triggers:
+  - affected
+  - pr
+  platforms:
+  - linux
+  command: python3 tests/installer-consistency-regression.py
+  invariants:
+  - Installer regression checks preserve deployment safety and compatibility
+  release_gate: true
+- id: INSTALLER-SHARED-PARITY-001
+  cost: cheap
+  estimated_seconds: 10
+  timeout_seconds: 30
+  agent_default: true
+  scope: static
+  name: INSTALLER-SHARED-PARITY-001 deterministic offline regression
+  level: static
+  domains:
+  - core
+  triggers:
+  - affected
+  - pr
+  platforms:
+  - linux
+  command: python3 tools/sync-installer-common.py --check
+  invariants:
+  - Installer regression checks preserve deployment safety and compatibility
+  release_gate: true
+- id: DP-RAM-001
+  cost: cheap
+  estimated_seconds: 10
+  timeout_seconds: 30
+  agent_default: true
+  scope: static
+  name: DP-RAM-001 deterministic offline regression
+  level: static
+  domains:
+  - core
+  triggers:
+  - affected
+  - pr
+  platforms:
+  - linux
+  command: bash tests/dp-test-r6-memory.sh
+  invariants:
+  - Installer regression checks preserve deployment safety and compatibility
+  release_gate: true
+- id: DP-RENAME-001
+  cost: cheap
+  estimated_seconds: 10
+  timeout_seconds: 60
+  agent_default: true
+  scope: static
+  name: DP-RENAME-001 deterministic offline regression
+  level: static
+  domains:
+  - core
+  triggers:
+  - affected
+  - pr
+  platforms:
+  - linux
+  command: python3 tests/dp-test-r72-rename.py
+  invariants:
+  - Installer regression checks preserve deployment safety and compatibility
+  release_gate: true
+- id: DP-SHUTDOWN-001
+  cost: cheap
+  estimated_seconds: 10
+  timeout_seconds: 30
+  agent_default: true
+  scope: static
+  name: DP-SHUTDOWN-001 deterministic offline regression
+  level: static
+  domains:
+  - core
+  triggers:
+  - affected
+  - pr
+  platforms:
+  - linux
+  command: python3 tests/dp-test-r72-shutdown.py
+  invariants:
+  - Installer regression checks preserve deployment safety and compatibility
+  release_gate: true
+- id: DP-LOCK-MEDIA-001
+  cost: cheap
+  estimated_seconds: 10
+  timeout_seconds: 60
+  agent_default: true
+  scope: static
+  name: DP-LOCK-MEDIA-001 deterministic offline regression
+  level: static
+  domains:
+  - core
+  triggers:
+  - affected
+  - pr
+  platforms:
+  - linux
+  command: python3 tests/dp-test-r74.py
+  invariants:
+  - Installer regression checks preserve deployment safety and compatibility
+  release_gate: true
+- id: DP-DOWNLOAD-001
+  cost: cheap
+  estimated_seconds: 10
+  timeout_seconds: 30
+  agent_default: true
+  scope: static
+  name: DP-DOWNLOAD-001 deterministic offline regression
+  level: static
+  domains:
+  - core
+  triggers:
+  - affected
+  - pr
+  platforms:
+  - linux
+  command: python3 tests/dp-test-r75.py
+  invariants:
+  - Installer regression checks preserve deployment safety and compatibility
+  release_gate: true
+- id: DP-OOM-001
+  cost: cheap
+  estimated_seconds: 10
+  timeout_seconds: 60
+  agent_default: true
+  scope: static
+  name: DP-OOM-001 deterministic offline regression
+  level: static
+  domains:
+  - core
+  triggers:
+  - affected
+  - pr
+  platforms:
+  - linux
+  command: python3 tests/dp-oom-regression.py
+  invariants:
+  - Installer regression checks preserve deployment safety and compatibility
+  release_gate: true
+
+- id: DP-MINIO-001
+  cost: cheap
+  estimated_seconds: 10
+  timeout_seconds: 60
+  agent_default: true
+  scope: static
+  name: MinIO STEP 14 offline regression
+  level: static
+  domains:
+  - core
+  triggers:
+  - affected
+  - pr
+  platforms:
+  - linux
+  command: python3 tests/dp-minio-regression.py
+  invariants:
+  - Fresh installation requires verified artifacts; DP S3 permissions remain bucket scoped
+  - DRY_RUN and cancel do not install services
+  release_gate: true
