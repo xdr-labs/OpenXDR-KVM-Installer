@@ -43,9 +43,14 @@ rc=0; step_14_configure_minio_backup || rc=$?
 [[ "$rc" == 2 ]]
 ''')
 bash(helpers+fn("step_14_configure_minio_backup")+mock+r'''
-whiptail_yesno() { [[ "$1" != "STEP 14 - HTTP WARNING" ]]; }
+whiptail_yesno() { [[ "$1" != "STEP 14 - Confirm fresh MinIO install" ]]; }
 rc=0; step_14_configure_minio_backup || rc=$?
 [[ "$rc" == 2 ]]
+''')
+# Only the normal install confirmation is shown; HTTP is the supported protocol.
+bash(helpers+fn("step_14_configure_minio_backup")+mock+r'''
+whiptail_yesno() { [[ "$1" == "STEP 14 - Confirm fresh MinIO install" ]] || exit 95; }
+step_14_configure_minio_backup
 ''')
 assert "SUCCESS_COMMAND_SHOWN" in bash(helpers+fn("step_14_configure_minio_backup")+mock+r'''
 DRY_RUN=0
@@ -174,3 +179,34 @@ rc=0; dp_minio_rebind_menu || rc=$?
 [[ "$rc" == 2 ]]
 ''')
 print("PASS existing MinIO IP rebind, rollback, active-connection refusal, DRY_RUN, credential/data preservation")
+
+# HTTP is an expected configuration, not a warning. Genuine failures still fail.
+assert "MINIO-TLS" not in fn("dp_minio_validation")
+assert "HTTP WARNING" not in fn("step_14_configure_minio_backup")
+validation=fn("dp_minio_validation").replace("cfg=/etc/xdr-minio",'cfg="$fixture/cfg"').replace("/etc/systemd/system/xdr-minio.service",'$fixture/unit').replace("/opt/xdr-minio/bin/",'$fixture/bin/').replace("/stellar-backup",'$fixture/data').replace("!= 0:700",'!= "$(id -u):700"').replace("== 'xdr-minio:xdr-minio 750'",'== "$(id -un):$(id -gn) 750"')
+bash(helpers+private+validation+r'''
+fixture=$(mktemp -d); trap 'rm -rf -- "$fixture"' EXIT
+installer_validation_item() { echo "$1 $2"; }
+systemctl() { return 0; }
+dp_minio_ready() { return 0; }
+[[ "$(dp_minio_validation)" == 'INFO MINIO' ]]
+mkdir -m 700 "$fixture/cfg"; mkdir -m 750 "$fixture/data"; mkdir "$fixture/bin"
+umask 077
+printf '10.20.7.98|http|stellar-backup|us-east-1\n' > "$fixture/cfg/settings"
+cp "$fixture/cfg/settings" "$fixture/cfg/setup-complete"
+touch "$fixture/cfg/server.env" "$fixture/cfg/connection.txt"
+touch "$fixture/bin/minio" "$fixture/bin/mc"; chmod 700 "$fixture/bin/"*
+[[ "$(dp_minio_validation)" == 'OK MINIO' ]]
+dp_minio_ready() { return 1; }
+[[ "$(dp_minio_validation)" == 'FAIL MINIO' ]]
+dp_minio_ready() { return 0; }
+systemctl() { return 1; }
+[[ "$(dp_minio_validation)" == 'FAIL MINIO' ]]
+systemctl() { return 0; }
+chmod 644 "$fixture/cfg/connection.txt"
+[[ "$(dp_minio_validation)" == 'FAIL MINIO' ]]
+chmod 600 "$fixture/cfg/connection.txt"
+printf 'invalid\n' > "$fixture/cfg/setup-complete"
+[[ "$(dp_minio_validation)" == 'FAIL MINIO' ]]
+''')
+print("PASS HTTP normal validation, real failure checks, no extra HTTP warning confirmation")
