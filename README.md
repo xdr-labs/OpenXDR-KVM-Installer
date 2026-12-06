@@ -157,7 +157,7 @@ Stellar Appliance CLI handles supported network, NTPsec, ACL, VM, and system ope
 See:
 
 - https://kvm.xdr.ooo/operations/appliance-cli
-- https://github.com/xdr-labs/Stellar-appliance-cli
+- https://github.com/isoc-labs/Stellar-appliance-cli
 
 ## Documentation
 
@@ -178,7 +178,7 @@ The documentation site is intentionally the detailed reference so this README do
 ## Related projects
 
 - XDR Labs Portal: https://xdr.ooo/
-- Stellar Appliance CLI: https://github.com/xdr-labs/Stellar-appliance-cli
+- Stellar Appliance CLI: https://github.com/isoc-labs/Stellar-appliance-cli
 
 ---
 
