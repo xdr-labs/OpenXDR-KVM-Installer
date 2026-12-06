@@ -143,3 +143,130 @@ assert aio.count('[DRY-RUN] VG expansion simulated') == 1
 assert sensor.count('[DRY-RUN] VG expansion simulated') == 1
 print('PASS deployment ordering and mixed-disk fail-closed safety gates')
 print('INSTALLER_FULL_CONSISTENCY=PASS')
+
+# Broadcom boot timing: simulate the sysfs state machine, never touch host PCI.
+vf_helpers = '\n'.join(fn(dp, n) for n in (
+    'dp_cluster_pf_path', 'dp_validate_pf_capacity', 'dp_cluster_vfs',
+    'dp_cluster_prepare_vfs', 'dp_cluster_vf_postup'))
+bash(vf_helpers + r'''
+log() { :; }
+t=$(mktemp -d); trap 'rm -rf -- "$t"' EXIT
+pf="$t/bus/pci/devices/0000:5c:00.1"
+mkdir -p "$pf" "$t/class/net/cltr0" "$t/bus/pci/devices/0000:5c:00.0"
+ln -s "$pf" "$t/class/net/cltr0/device"
+printf '8\n' > "$pf/sriov_totalvfs"
+printf '0\n' > "$pf/sriov_numvfs"
+printf '0x1002\n' > "$t/class/net/cltr0/flags"
+CLTR0_NIC_PCI=0000:5c:00.1
+CLTR0_NIC_EFFECTIVE=cltr0
+CLUSTER_NIC_TYPE=SRIOV
+DRY_RUN=0
+# Mock only the asynchronous kernel enumeration, not the VF count writes.
+dp_cluster_vfs() { [[ "$(cat "$pf/sriov_numvfs")" -ge 2 ]]; }
+if dp_cluster_prepare_vfs "$t"; then exit 41; fi
+[[ "$(cat "$pf/sriov_numvfs")" == 0 ]]
+printf '0x1003\n' > "$t/class/net/cltr0/flags"
+DRY_RUN=1
+if dp_cluster_prepare_vfs "$t"; then exit 42; fi
+[[ "$(cat "$pf/sriov_numvfs")" == 0 ]]
+DRY_RUN=0
+CLUSTER_NIC_TYPE=BRIDGE
+if dp_cluster_prepare_vfs "$t"; then exit 43; fi
+[[ "$(cat "$pf/sriov_numvfs")" == 0 ]]
+CLUSTER_NIC_TYPE=SRIOV
+dp_cluster_prepare_vfs "$t"
+[[ "$(cat "$pf/sriov_numvfs")" == 2 ]]
+dp_cluster_prepare_vfs "$t"
+printf '4\n' > "$pf/sriov_numvfs"
+dp_cluster_prepare_vfs "$t"
+[[ "$(cat "$pf/sriov_numvfs")" == 4 ]]
+printf '1\n' > "$pf/sriov_numvfs"
+if dp_cluster_prepare_vfs "$t"; then exit 44; fi
+[[ "$(cat "$pf/sriov_numvfs")" == 1 ]]
+printf '0\n' > "$pf/sriov_numvfs"
+ln -s "$pf" "$pf/virtfn1"
+if dp_cluster_prepare_vfs "$t"; then exit 45; fi
+[[ "$(cat "$pf/sriov_numvfs")" == 0 ]]
+rm "$pf/virtfn1"
+ln -sfn "$t/bus/pci/devices/0000:5c:00.0" "$t/class/net/cltr0/device"
+if dp_cluster_prepare_vfs "$t"; then exit 46; fi
+[[ "$(cat "$pf/sriov_numvfs")" == 0 ]]
+''')
+# Run the emitted boot command against a simulated sysfs; the ip stub models UP.
+bash(vf_helpers + r'''
+t=$(mktemp -d); trap 'rm -rf -- "$t"' EXIT
+pf="$t/bus/pci/devices/0000:5c:00.1"
+mkdir -p "$pf" "$t/class/net/cltr0" "$t/bin"
+ln -s "$pf" "$t/class/net/cltr0/device"
+echo 8 > "$pf/sriov_totalvfs"; echo 0 > "$pf/sriov_numvfs"
+printf '#!/bin/sh\n[ "$*" = "link set dev cltr0 up" ]\n' > "$t/bin/ip"
+chmod +x "$t/bin/ip"; export PATH="$t/bin:$PATH"
+line=$(dp_cluster_vf_postup 0000:5c:00.1 2)
+cmd=${line#*post-up }
+cmd=${cmd//\/sys/$t}
+bash -n <<< "$cmd"
+bash -c "$cmd"
+[[ "$(cat "$pf/sriov_numvfs")" == 2 ]]
+echo 4 > "$pf/sriov_numvfs"; bash -c "$cmd"
+[[ "$(cat "$pf/sriov_numvfs")" == 4 ]]
+echo 1 > "$pf/sriov_numvfs"
+if bash -c "$cmd"; then exit 47; fi
+[[ "$(cat "$pf/sriov_numvfs")" == 1 ]]
+if dp_cluster_vf_postup '0000:5c:00.1;bad' 2; then exit 48; fi
+''')
+for name in ('step_12_sriov_cpu_affinity_v621','step_12_sriov_cpu_affinity'):
+    body=fn(dp,name)
+    assert body.index('allow-empty') < body.index('STEP 12 Execution Confirmation')
+    assert body.index('STEP 12 Execution Confirmation') < body.index('dp_cluster_prepare_vfs')
+    assert body.index('dp_cluster_prepare_vfs') < body.index('dp_cluster_persist_vfs') < body.index('virsh shutdown')
+    assert 'dp_cluster_vfs || true' not in body
+assert 'dp_cluster_vf_postup' in fn(dp,'step_03_nic_ifupdown')
+assert 'ATTR{device/sriov_numvfs}' not in fn(dp,'step_03_nic_ifupdown')
+print('PASS SR-IOV PF UP sequencing, zero-only creation, existing VF preservation, bridge/DRY_RUN/identity guards and boot command')
+
+# Exercise the actual strict VF topology check, including shared IOMMU groups.
+bash(vf_helpers + r'''
+t=$(mktemp -d); trap 'rm -rf -- "$t"' EXIT
+pf="$t/bus/pci/devices/0000:5c:00.1"
+mkdir -p "$pf"
+echo 8 > "$pf/sriov_totalvfs"
+CLTR0_NIC_PCI=0000:5c:00.1
+for i in 0 1; do
+    vf="$t/bus/pci/devices/0000:5c:03.$i"
+    group="$t/groups/$i"
+    mkdir -p "$vf" "$group/devices"
+    ln -s "$vf" "$pf/virtfn$i"
+    ln -s "$pf" "$vf/physfn"
+    ln -s "$group" "$vf/iommu_group"
+    ln -s "$vf" "$group/devices/${vf##*/}"
+done
+[[ "$(dp_cluster_vfs "$t")" == $'0000:5c:03.0\n0000:5c:03.1' ]]
+ln -s "$pf" "$t/groups/1/devices/${pf##*/}"
+if dp_cluster_vfs "$t"; then exit 49; fi
+''')
+# Persistence fixture uses a temporary tree and substitutes the fixture owner
+# only; the real installer checks root ownership and the exact legacy stanza.
+persist = fn(dp, 'dp_cluster_persist_vfs').replace(
+    '/etc/network/interfaces.d/', '$t/').replace(
+    '== 0:0:1', '== "$(id -u):$(id -g):1"')
+bash(vf_helpers + '\n' + persist + r'''
+log() { :; }
+t=$(mktemp -d); trap 'rm -rf -- "$t"' EXIT
+fixture_pf="$t/pf/0000:5c:00.1"; mkdir -p "$fixture_pf"
+dp_cluster_pf_path() { printf '%s\n' "$fixture_pf"; }
+DRY_RUN=0; CLUSTER_NIC_TYPE=SRIOV
+cfg="$t/00-cltr0.cfg"
+printf 'auto cltr0\niface cltr0 inet manual\n' > "$cfg"
+chmod 600 "$cfg"
+dp_cluster_persist_vfs
+grep -q 'post-up /bin/sh -ec' "$cfg"
+[[ "$(stat -c %a "$cfg")" == 600 ]]
+before=$(sha256sum "$cfg")
+dp_cluster_persist_vfs
+[[ "$(sha256sum "$cfg")" == "$before" ]]
+echo '# local custom config' >> "$cfg"
+before=$(sha256sum "$cfg")
+if dp_cluster_persist_vfs; then exit 50; fi
+[[ "$(sha256sum "$cfg")" == "$before" ]]
+''')
+print('PASS strict VF IOMMU isolation and scoped, idempotent persistence')

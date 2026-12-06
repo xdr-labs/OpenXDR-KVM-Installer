@@ -1628,6 +1628,58 @@ dp_cluster_vfs() {
   done
 }
 
+# Broadcom bnxt_en rejects VF creation while the PF is administratively DOWN.
+# Preserve existing VFs; never reset a nonzero VF allocation or another PF.
+dp_cluster_prepare_vfs() {
+  local sys="${1:-/sys}" pf nic="${CLTR0_NIC_EFFECTIVE:-cltr0}" requested="${CLTR0_NUMVFS:-2}" count flags
+  [[ "${DRY_RUN:-0}" == 0 && "${CLUSTER_NIC_TYPE:-BRIDGE}" == SRIOV ]] || return 1
+  pf=$(dp_cluster_pf_path "$sys") || return 1
+  dp_validate_pf_capacity "$pf" "$requested" || return 1
+  [[ "$nic" =~ ^[A-Za-z0-9_.:-]+$ && "$(readlink -e "$sys/class/net/$nic/device")" == "$pf" ]] || { log '[ERROR] Cluster NIC/PF identity mismatch.' >&2; return 1; }
+  count=$(<"$pf/sriov_numvfs") || return 1
+  [[ "$count" =~ ^(0|[1-9][0-9]{0,4})$ ]] || return 1
+  if (( count == 0 )); then
+    flags=$(<"$sys/class/net/$nic/flags") || return 1
+    [[ "$flags" =~ ^0x[0-9a-fA-F]+$ ]] && (( flags & 1 )) || { log '[ERROR] Cluster PF is DOWN; bring the configured cluster interface UP before retrying.' >&2; return 1; }
+    if compgen -G "$pf/virtfn*" >/dev/null; then return 1; fi
+    log "[STEP SR-IOV] Enabling $requested VFs on ${pf##*/} after interface UP." >&2
+    printf '%s\n' "$requested" > "$pf/sriov_numvfs" || { log '[ERROR] Kernel rejected VF creation; inspect kernel log.' >&2; return 1; }
+    count=$(<"$pf/sriov_numvfs") || return 1
+  fi
+  [[ "$count" =~ ^[1-9][0-9]{0,4}$ ]] && (( count >= requested )) || { log '[ERROR] Insufficient existing VFs; refusing to reset an allocation.' >&2; return 1; }
+  # The kernel creates virtfn links synchronously; validate role and IOMMU isolation.
+  dp_cluster_vfs "$sys" >/dev/null || { log '[ERROR] VF identity/IOMMU validation failed.' >&2; return 1; }
+}
+
+# Generate the persistent ifupdown configuration for the selected PF only.
+# Run after ifup, not during udev add (which may precede driver readiness).
+dp_cluster_vf_postup() {
+  local pci="$1" requested="$2"
+  [[ "$pci" =~ ^[[:xdigit:]]{4}:[[:xdigit:]]{2}:[[:xdigit:]]{2}\.[0-7]$ && "$requested" =~ ^[1-9][0-9]{0,3}$ ]] && (( requested >= 2 )) || return 1
+  printf '    post-up /bin/sh -ec '\''p=/sys/bus/pci/devices/%s; test "$(readlink -e /sys/class/net/cltr0/device)" = "$(readlink -e "$p")"; test ! -e "$p/physfn"; ip link set dev cltr0 up; test "$(cat "$p/sriov_totalvfs")" -ge %s; n=$(cat "$p/sriov_numvfs"); if [ "$n" -eq 0 ]; then echo %s > "$p/sriov_numvfs"; fi; test "$(cat "$p/sriov_numvfs")" -ge %s'\''\n' "$pci" "$requested" "$requested" "$requested"
+}
+
+# Repair only the unmodified legacy installer-generated cltr0 stanza when
+# STEP 12 is retried on an already deployed host. No network restart.
+dp_cluster_persist_vfs() {
+  local cfg=/etc/network/interfaces.d/00-cltr0.cfg pf current expected tmp old post mode
+  [[ "${DRY_RUN:-0}" == 0 && "${CLUSTER_NIC_TYPE:-BRIDGE}" == SRIOV ]] || return 1
+  pf=$(dp_cluster_pf_path) || return 1
+  [[ -f "$cfg" && ! -L "$cfg" && "$(stat -c '%u:%g:%h' "$cfg")" == 0:0:1 ]] && mode=$(stat -c %a "$cfg") && [[ "$mode" == 644 || "$mode" == 600 || "$mode" == 640 ]] || { log '[ERROR] Unsafe or missing cluster interface config.'; return 1; }
+  old=$'auto cltr0\niface cltr0 inet manual'
+  post=$(dp_cluster_vf_postup "${pf##*/}" "${CLTR0_NUMVFS:-2}") || return 1
+  expected="$old"$'\n'"$post"
+  current=$(cat "$cfg") || return 1
+  [[ "$current" != "$expected" ]] || return 0
+  [[ "$current" == "$old" ]] || { log '[ERROR] Custom cluster interface config; refusing to overwrite. Reconcile the VF post-up configuration before retry.'; return 1; }
+  tmp=$(mktemp /etc/network/interfaces.d/.xdr-cltr0.XXXXXX) || return 1
+  if ! printf '%s\n' "$expected" > "$tmp" || ! chmod "$mode" "$tmp" || [[ "$(cat "$cfg")" != "$current" ]] || ! mv -T -- "$tmp" "$cfg"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  log '[STEP 12] Persistent cluster VF initialization configured for next boot.'
+}
+
 dp_partition_path() {
   local disk="$1"
   [[ "$disk" =~ ^/dev/[a-zA-Z0-9]+$ ]] || return 1
@@ -1788,7 +1840,7 @@ dp_step12_cpu_plan() {
 # shutdown, PCI detach, or XML regeneration. Bridge mode never removes a foreign
 # hostdev; an old VF that can no longer be identified requires manual resolution.
 dp_step12_preflight() {
-  local dl="$1" da="$2" mode="$3" sys="${4:-/sys}" dlres dares pf='' vfs=''
+  local dl="$1" da="$2" mode="$3" sys="${4:-/sys}" phase="${5:-strict}" dlres dares pf='' vfs=''
   [[ "${DRY_RUN:-0}" != 1 ]] || return 0
   [[ "$dl" =~ ^dl-[A-Za-z0-9][A-Za-z0-9.-]*$ && "$da" =~ ^da-[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || return 1
   [[ "$mode" == BRIDGE || "$mode" == SRIOV ]] || return 1
@@ -1796,7 +1848,13 @@ dp_step12_preflight() {
   dares=$(dp_vm_resources "$da") || return 1
   dp_validate_resource_pair "$(dp_plan_value "$dlres" PEER_CPU)" "$(dp_plan_value "$dares" PEER_CPU)" "$(dp_plan_value "$dlres" PEER_RAM_GIB)" "$(dp_plan_value "$dares" PEER_RAM_GIB)" || return 1
   pf=$(dp_cluster_pf_path "$sys") || { log '[ERROR] Cannot resolve selected cluster PF.'; return 1; }
-  if [[ "$mode" == SRIOV ]]; then vfs=$(dp_cluster_vfs "$sys") || return 1; fi
+  if [[ "$mode" == SRIOV ]]; then
+    if ! vfs=$(dp_cluster_vfs "$sys"); then
+      [[ "$phase" == allow-empty && "$(cat "$pf/sriov_numvfs" 2>/dev/null)" == 0 ]] && ! compgen -G "$pf/virtfn*" >/dev/null || { log '[ERROR] Cluster VFs unavailable or unsafe.'; return 1; }
+      dp_validate_pf_capacity "$pf" "${CLTR0_NUMVFS:-2}" || return 1
+      vfs=''
+    fi
+  fi
   python3 - "$dl" "$da" "$mode" "$pf" "$vfs" <<'PREFLIGHT'
 import os, pathlib, subprocess, sys, xml.etree.ElementTree as E
 DL, DA, mode, pf, vfs = sys.argv[1:]
@@ -4772,15 +4830,11 @@ step_03_nic_ifupdown() {
   MGT_IP_ADDR="$new_ip"; MGT_IP_PREFIX="$new_prefix"; MGT_GW="$new_gw"; MGT_DNS="$new_dns"
   [[ "${DRY_RUN}" -eq 1 ]] || save_config || return 1
   step03_cleanup_previous_mgt_mode "${mgt_mode}" || return 1
-  local numvfs cltr0_extra is_sriov_mode
+  local numvfs is_sriov_mode
   numvfs="${CLTR0_NUMVFS:-2}"
-  cltr0_extra=""
   is_sriov_mode=1
   if [[ "${cluster_nic_type}" == "BRIDGE" ]]; then
     is_sriov_mode=0
-  fi
-  if [[ "${is_sriov_mode}" -eq 1 ]]; then
-    cltr0_extra=", ATTR{device/sriov_numvfs}=\"${numvfs}\""
   fi
 
   local udev_content
@@ -4788,7 +4842,7 @@ step_03_nic_ifupdown() {
     udev_content=$(cat <<EOF
 # XDR Installer persistent interface names (declarative)
 ACTION=="add", SUBSYSTEM=="net", KERNELS=="${mgt_pci}", NAME:="mgt"
-ACTION=="add", SUBSYSTEM=="net", KERNELS=="${cltr0_pci}", NAME:="cltr0"${cltr0_extra}
+ACTION=="add", SUBSYSTEM=="net", KERNELS=="${cltr0_pci}", NAME:="cltr0"
 ACTION=="add", SUBSYSTEM=="net", KERNELS=="${host_pci}", NAME:="hostmgmt"
 EOF
 )
@@ -4797,7 +4851,7 @@ EOF
 # XDR Installer persistent interface names (declarative)
 ACTION=="add", SUBSYSTEM=="net", KERNELS=="${mgt_pci}", NAME:="${bn_pri}"
 ACTION=="add", SUBSYSTEM=="net", KERNELS=="${mgt_bak_pci}", NAME:="${bn_bak}"
-ACTION=="add", SUBSYSTEM=="net", KERNELS=="${cltr0_pci}", NAME:="cltr0"${cltr0_extra}
+ACTION=="add", SUBSYSTEM=="net", KERNELS=="${cltr0_pci}", NAME:="cltr0"
 ACTION=="add", SUBSYSTEM=="net", KERNELS=="${host_pci}", NAME:="hostmgmt"
 EOF
 )
@@ -4840,21 +4894,7 @@ EOF
   fi
 
   if [[ "${is_sriov_mode}" -eq 1 ]]; then
-    if [[ "${DRY_RUN}" -eq 1 ]]; then
-      log "[DRY-RUN] Would verify cltr0 sriov_numvfs in ${udev_file}"
-      log "[DRY-RUN] Would verify cltr0 sriov_numvfs in ${udev_lib_file}"
-    else
-      local etc_has="no" lib_has="no"
-      if [[ -f "${udev_file}" ]] && grep -q "NAME:=\"cltr0\".*sriov_numvfs" "${udev_file}" 2>/dev/null; then
-        etc_has="yes"
-      fi
-      if [[ -f "${udev_lib_file}" ]] && grep -q "NAME:=\"cltr0\".*sriov_numvfs" "${udev_lib_file}" 2>/dev/null; then
-        lib_has="yes"
-      fi
-      log "[STEP 03] SR-IOV udev rule check: ${udev_file} cltr0 sriov_numvfs=${etc_has}"
-      log "[STEP 03] SR-IOV udev rule check: ${udev_lib_file} cltr0 sriov_numvfs=${lib_has}"
-    fi
-    log "[STEP 03] SR-IOV VF creation applies at reboot (udev add). Reboot is required before STEP 12."
+    log "[STEP 03] SR-IOV VF creation is deferred until cluster interface UP at boot."
   fi
 
   # Save effective ifnames for later steps (state stability)
@@ -4970,6 +5010,11 @@ auto cltr0
 iface cltr0 inet manual
 EOF
 )
+  if [[ "$is_sriov_mode" == 1 ]]; then
+    local vf_postup
+    vf_postup=$(dp_cluster_vf_postup "$cltr0_pci" "$numvfs") || return 1
+    cltr0_content+=$'\n'"$vf_postup"
+  fi
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     log "[DRY-RUN] Will write to ${cltr0_cfg}:\n${cltr0_content}"
   else
@@ -9778,7 +9823,7 @@ step_12_sriov_cpu_affinity_v621() {
     fi
   fi
 
-  dp_step12_preflight "$DL_VM" "$DA_VM" "${CLUSTER_NIC_TYPE:-BRIDGE}" || return 1
+  dp_step12_preflight "$DL_VM" "$DA_VM" "${CLUSTER_NIC_TYPE:-BRIDGE}" /sys allow-empty || return 1
   local cpu_plan
   cpu_plan=$(dp_step12_cpu_plan "$DL_VM" "$DA_VM") || { log '[ERROR] VM CPU topology is invalid.'; return 1; }
   if [[ "${_DRY}" == 0 ]]; then
@@ -9829,6 +9874,12 @@ Do you want to continue?"
   then
     log "User canceled STEP 12 execution."
     return 2
+  fi
+
+  if [[ "${_DRY}" == 0 && "${CLUSTER_NIC_TYPE:-BRIDGE}" == SRIOV ]]; then
+    dp_cluster_prepare_vfs || { whiptail_msgbox "STEP 12 - SR-IOV" "VF initialization failed. Check the cluster PF state and kernel log." 12 75; return 1; }
+    dp_step12_preflight "$DL_VM" "$DA_VM" SRIOV || return 1
+    dp_cluster_persist_vfs || return 1
   fi
 
   if [[ "${_STEP12_DP_VERSION}" == 6.2.1 && "${_DRY}" == 0 ]]; then
@@ -10045,7 +10096,7 @@ CLOUD
   log "[STEP 12] Auto-detecting SR-IOV VF PCI devices"
 
   local vf_list
-  vf_list="$(dp_cluster_vfs || true)"
+  vf_list="$(dp_cluster_vfs)" || vf_list=""
 
   if [[ -z "${vf_list}" ]]; then
     if [[ "${_DRY}" -eq 1 ]]; then
@@ -12634,7 +12685,7 @@ step_12_sriov_cpu_affinity() {
             log "[STEP 12] No DA VM found, using default: ${DA_VM}"
         fi
     fi
-  dp_step12_preflight "$DL_VM" "$DA_VM" "${CLUSTER_NIC_TYPE:-BRIDGE}" || return 1
+  dp_step12_preflight "$DL_VM" "$DA_VM" "${CLUSTER_NIC_TYPE:-BRIDGE}" /sys allow-empty || return 1
   local cpu_plan
   cpu_plan=$(dp_step12_cpu_plan "$DL_VM" "$DA_VM") || { log '[ERROR] VM CPU topology is invalid.'; return 1; }
   if [[ "${_DRY}" == 0 ]]; then
@@ -12700,6 +12751,11 @@ Do you want to continue?"
       then
         log "User canceled STEP 12 execution."
     return 2
+      fi
+      if [[ "${_DRY}" == 0 ]]; then
+        dp_cluster_prepare_vfs || { whiptail_msgbox "STEP 12 - SR-IOV" "VF initialization failed. Check the cluster PF state and kernel log." 12 75; return 1; }
+        dp_step12_preflight "$DL_VM" "$DA_VM" SRIOV || return 1
+        dp_cluster_persist_vfs || return 1
       fi
       # Continue with existing SR-IOV logic below
     else
@@ -12903,7 +12959,7 @@ CLOUD
     log "[STEP 12] Auto-detecting SR-IOV VF PCI devices"
 
     local vf_list
-    vf_list="$(dp_cluster_vfs || true)"
+    vf_list="$(dp_cluster_vfs)" || vf_list=""
 
     if [[ -z "${vf_list}" ]]; then
         if [[ "${_DRY}" -eq 1 ]]; then
