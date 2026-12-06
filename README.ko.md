@@ -119,6 +119,8 @@ DP 노드에서 접근 가능한 사설 IPv4, Bucket(기본 stellar-backup), Reg
 
 설치기는 전용 서비스 및 관리자/DP 계정을 만들고 Bucket 범위의 LIST/PUT/GET/DELETE를 검증합니다. 완료 후 root 계정에서 `cat /etc/xdr-minio/connection.txt` 명령으로 DP 연결 정보와 인증 키를 확인합니다. DP의 System > Data Management > Snapshot Storage Configuration에서 Backup/Restore, general_s3를 선택해 연결 정보를 등록하고 실제 백업을 별도로 검증합니다. [Stellar Cyber 6.6.x 공식 설정 문서](https://docs.stellarcyber.ai/6.6.x/Configure/DP/Data-Mgmt/Storage-External-S3-General-Config.htm)를 참고합니다.
 
+고객사에서 KVM 호스트 관리 IP를 변경한 후 STEP 14를 다시 실행합니다. 기존 MinIO가 자동 감지되면 새로 설정한 사설 관리 IP를 입력하고, 백업/다운로드가 완료된 상태에서 서비스 재시작을 확인합니다. Bucket, 인증 키, 백업 데이터는 그대로 유지됩니다. `cat /etc/xdr-minio/connection.txt`로 새 Endpoint를 확인하여 DP와 노트북 S3 Client의 주소를 변경합니다. 설치 파일을 다시 다운로드할 필요가 없습니다.
+
 노트북에 백업 데이터를 저장하려면 신뢰된 네트워크에서 TCP 9000에 접근 가능한 MinIO Client(mc)를 사용합니다. 다운로드 전용 ListBucket/GetObject 권한 계정을 권장합니다. 테스트용 기존 DP 키는 쓰기/삭제도 가능하므로 주의하고 쉘 히스토리에 실제 키를 남기지 않습니다. DP 백업 완료 후 Repository 쓰기 및 보존 정책에 의한 삭제 작업을 중지하고 전체 Bucket을 새 빈 로컬 폴더로 다운로드합니다.
 
 ```bash

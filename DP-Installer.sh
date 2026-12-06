@@ -14691,8 +14691,121 @@ MINIO_UNIT
   log '[SUCCESS] MinIO readiness and dedicated DP account LIST/PUT/GET/DELETE verified.'
 )
 
+# Read only complete installer-owned HTTP settings; never source credential files.
+dp_minio_existing_settings() {
+  local cfg="${1:-/etc/xdr-minio}" ip scheme bucket region extra f
+  [[ ! -L "$cfg" && -d "$cfg" && "$(stat -c '%u:%a' "$cfg")" == 0:700 ]] || return 1
+  for f in settings setup-complete server.env connection.txt; do
+    dp_minio_private_file "$cfg/$f" || return 1
+  done
+  IFS='|' read -r ip scheme bucket region extra < "$cfg/settings" || return 1
+  [[ -z "$extra" ]] && dp_minio_settings_valid "$ip" "$scheme" "$bucket" "$region" || return 1
+  [[ "$(cat "$cfg/settings")" == "$ip|$scheme|$bucket|$region" &&
+     "$(cat "$cfg/setup-complete")" == "$ip|$scheme|$bucket|$region" ]] || return 1
+  [[ "$(grep '^MINIO_BIND=' "$cfg/server.env")" == "MINIO_BIND=$ip:9000" &&
+     "$(grep '^Endpoint URL: ' "$cfg/connection.txt")" == "Endpoint URL: http://$ip:9000" &&
+     "$(grep '^Bucket: ' "$cfg/connection.txt")" == "Bucket: $bucket" &&
+     "$(grep '^Region: ' "$cfg/connection.txt")" == "Region: $region" ]] || return 1
+  printf '%s|%s|%s|%s\n' "$ip" "$scheme" "$bucket" "$region"
+}
+
+# Stage all four replacement files and retain a private recovery copy.
+# The data directory, service definition, users, bucket and credentials are untouched.
+dp_minio_rebind() (
+  umask 077
+  local new="$1" cfg=/etc/xdr-minio bin=/opt/xdr-minio/bin
+  local old scheme bucket region extra settings backup f access secret ready=0 i
+  [[ "${DRY_RUN:-1}" == 0 && "$EUID" == 0 ]] || return 1
+  settings=$(dp_minio_existing_settings "$cfg") || return 1
+  IFS='|' read -r old scheme bucket region extra <<< "$settings"
+  dp_minio_settings_valid "$new" http "$bucket" "$region" || return 1
+  ip -o -4 addr show | awk -v wanted="$new" '{split($4,a,"/");if(a[1]==wanted)found=1}END{exit !found}' || { log '[ERROR] New IP is not configured on the host.'; return 1; }
+  [[ -x "$bin/mc" && -x "$bin/minio" && ! -L /stellar-backup &&
+     "$(stat -c '%U:%G %a' /stellar-backup)" == 'xdr-minio:xdr-minio 750' ]] || return 1
+  systemctl cat xdr-minio.service >/dev/null 2>&1 || return 1
+  access=$(sed -n 's/^Access Token: //p' "$cfg/connection.txt")
+  secret=$(sed -n 's/^Secret Token: //p' "$cfg/connection.txt")
+  [[ "$access" =~ ^xdrdp[0-9a-f]{16}$ && "$secret" =~ ^[0-9a-f]{48}$ ]] || return 1
+  # Existing address may already be gone; never require the old endpoint to be healthy.
+  local listeners
+  listeners=$(ss -Htn state established '( sport = :9000 )') || return 1
+  [[ -z "$listeners" ]] || { log '[ERROR] Active S3 connections. Stop backups/downloads and retry.'; return 1; }
+  backup=$(mktemp -d "$cfg/rebind-backup.XXXXXX") || return 1
+  mkdir -m 0700 "$backup/new" || return 1
+  for f in settings setup-complete server.env connection.txt; do
+    cp -p -- "$cfg/$f" "$backup/$f" || return 1
+  done
+  printf '%s|http|%s|%s\n' "$new" "$bucket" "$region" > "$backup/new/settings" || return 1
+  cp -p "$backup/new/settings" "$backup/new/setup-complete" || return 1
+  sed "s/^MINIO_BIND=.*/MINIO_BIND=$new:9000/" "$backup/server.env" > "$backup/new/server.env" || return 1
+  sed "s|^Endpoint URL: .*|Endpoint URL: http://$new:9000|" "$backup/connection.txt" > "$backup/new/connection.txt" || return 1
+  # Restore the prior settings on any normal error or interrupt. Keep the
+  # backup path for recovery even if the previous address no longer exists.
+  local changed=0
+  rollback() {
+    local rc=$? restored=1 name
+    trap - EXIT HUP INT TERM
+    if (( rc != 0 && changed )); then
+      log "[ERROR] IP change failed. Restoring configuration from $backup"
+      for name in settings setup-complete server.env connection.txt; do
+        install -m 0600 "$backup/$name" "$backup/new/$name" &&
+          mv -T -- "$backup/new/$name" "$cfg/$name" || restored=0
+      done
+      if ((restored)) && systemctl restart xdr-minio.service && dp_minio_ready "http://$old:9000"; then
+        log '[INFO] Previous settings and service restored.'
+      else
+        log "[ERROR] Previous endpoint may be unavailable after host IP change. Recovery files: $backup. Retry STEP 14 after checking the host IP."
+      fi
+    fi
+    exit "$rc"
+  }
+  trap rollback EXIT
+  trap 'exit 1' HUP INT TERM
+  changed=1
+  for f in settings setup-complete server.env connection.txt; do
+    mv -T -- "$backup/new/$f" "$cfg/$f" || return 1
+  done
+  systemctl restart xdr-minio.service || return 1
+  for i in {1..15}; do
+    if dp_minio_ready "http://$new:9000"; then ready=1; break; fi
+    sleep 2
+  done
+  ((ready)) || return 1
+  # Confirm the existing DP account can still list the existing bucket.
+  export MC_CONFIG_DIR="$backup/mc"
+  MC_HOST_xdrdp="http://$access:$secret@$new:9000" "$bin/mc" ls "xdrdp/$bucket" >/dev/null 2>&1 || return 1
+  dp_minio_existing_settings "$cfg" >/dev/null || return 1
+  log "[SUCCESS] MinIO endpoint updated to http://$new:9000. Previous settings: $backup"
+  trap - EXIT HUP INT TERM
+  return 0
+)
+
+dp_minio_rebind_menu() {
+  local settings old scheme bucket region new default_ip
+  settings=$(dp_minio_existing_settings) || { whiptail_msgbox 'STEP 14 - Existing MinIO' 'Existing configuration is incomplete or inconsistent. Review /etc/xdr-minio and the installer log. No changes applied.'; return 1; }
+  IFS='|' read -r old scheme bucket region <<< "$settings"
+  default_ip=$(ip -o -4 addr show dev "${MGT_NIC_NAME:-mgt}" 2>/dev/null | awk 'NR==1 {split($4,a,"/");print a[1]}') || default_ip=''
+  new=$(whiptail_inputbox 'STEP 14 - Change MinIO IP' "Current endpoint: http://$old:9000. Enter the new KVM host Management IPv4 address already configured on the host." "${default_ip:-$old}") || return 2
+  dp_minio_settings_valid "$new" http "$bucket" "$region" || { whiptail_msgbox 'STEP 14 - Invalid IP' 'Enter a valid private IPv4 address.'; return 1; }
+  if ! whiptail_yesno 'STEP 14 - Confirm IP change' "Old endpoint: http://$old:9000\nNew endpoint: http://$new:9000\nBucket and credentials are preserved. Finish/stop all backup and download jobs first. MinIO will restart. Continue?"; then return 2; fi
+  if [[ "${DRY_RUN:-1}" == 1 ]]; then
+    whiptail_msgbox 'STEP 14 - DRY RUN' 'Would update the MinIO endpoint and restart the service. No changes applied.'
+    return 0
+  fi
+  if ! dp_minio_rebind "$new"; then
+    whiptail_msgbox 'STEP 14 - IP change failed' 'Check the new host IP, active S3 connections, installer log and journalctl -u xdr-minio. Existing backup data and credentials are unchanged.'
+    return 1
+  fi
+  whiptail_msgbox 'STEP 14 - MinIO IP updated' "Endpoint: http://$new:9000\nExisting Bucket, Access/Secret Tokens and backups preserved.\ncat /etc/xdr-minio/connection.txt\nUpdate the Endpoint URL in DP backup storage settings and verify backup access." 17 85
+  return 0
+}
+
 step_14_configure_minio_backup() {
   local ip scheme=http bucket region default_ip
+  if [[ -e /etc/xdr-minio || -L /etc/xdr-minio || -e /etc/systemd/system/xdr-minio.service ]]; then
+    dp_minio_rebind_menu
+    return $?
+  fi
   default_ip=$(ip -o -4 addr show dev "${MGT_NIC_NAME:-mgt}" 2>/dev/null | awk 'NR==1 {split($4,a,"/");print a[1]}') || default_ip=''
   ip=$(whiptail_inputbox 'STEP 14 - S3 bind address' 'Enter the private KVM host Management IPv4 reachable by DP nodes.' "$default_ip") || return 2
   bucket=$(whiptail_inputbox 'STEP 14 - Bucket' 'Enter a dedicated lowercase bucket name.' stellar-backup) || return 2

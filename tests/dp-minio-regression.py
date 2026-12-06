@@ -111,3 +111,66 @@ d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT
 if dp_minio_download "$d"; then exit 1; fi
 ''')
 print("PASS MinIO private endpoint, scoped policy, DRY_RUN, cancellation, artifact preflight, menu replacement")
+
+# Existing install: exercise actual update transaction on a private fixture;
+# substitute only filesystem root, fixture ownership, service and S3 operations.
+existing=fn("dp_minio_existing_settings").replace("== 0:700",'== "$(id -u):700"')
+private=fn("dp_minio_private_file").replace("== 0:600:1",'== "$(id -u):600:1"')
+a=s.index("\ndp_minio_rebind() (")+1
+rebind=s[a:s.index("\n)\n",a)+3]
+rebind=rebind.replace("cfg=/etc/xdr-minio bin=/opt/xdr-minio/bin",'cfg="$fixture/cfg" bin="$fixture/bin"')
+rebind=rebind.replace('"$EUID" == 0','"$EUID" == "$(id -u)"')
+rebind=rebind.replace('/stellar-backup','"$fixture/data"').replace('== \'xdr-minio:xdr-minio 750\'','== "$(id -un):$(id -gn) 750"')
+# quoted data path in stat is safe in fixture; avoid a doubled quote
+rebind=rebind.replace('"$fixture/data"', '"$fixture/data"')
+bash(helpers+private+existing+rebind+r'''
+fixture=$(mktemp -d); trap 'rm -rf -- "$fixture"' EXIT
+mkdir -m 700 "$fixture/cfg"; mkdir -m 750 "$fixture/data"; mkdir "$fixture/bin"
+cfg="$fixture/cfg"
+umask 077
+printf '10.20.7.98|http|stellar-backup|us-east-1\n' > "$cfg/settings"
+cp "$cfg/settings" "$cfg/setup-complete"
+printf 'MINIO_ROOT_USER=unchanged\nMINIO_ROOT_PASSWORD=unchanged\nMINIO_BIND=10.20.7.98:9000\n' > "$cfg/server.env"
+printf 'Endpoint URL: http://10.20.7.98:9000\nBucket: stellar-backup\nAccess Token: xdrdp0123456789abcdef\nSecret Token: 0123456789abcdef0123456789abcdef0123456789abcdef\nRegion: us-east-1\n' > "$cfg/connection.txt"
+printf 'backup-data' > "$fixture/data/object"
+printf '#!/bin/bash\n[[ "$MC_HOST_xdrdp" == *"@192.168.10.100:9000" ]]\n' > "$fixture/bin/mc"
+cp "$fixture/bin/mc" "$fixture/bin/minio"
+chmod 700 "$fixture/bin/"*
+DRY_RUN=0
+log() { :; }
+ip() { echo '2: mgt inet 192.168.10.100/24'; }
+ss() { :; }
+systemctl() { return 0; }
+dp_minio_ready() { return 0; }
+sleep() { :; }
+before=$(grep -v '^Endpoint URL:' "$cfg/connection.txt")
+if dp_minio_rebind 192.168.10.101; then exit 51; fi
+[[ "$(cat "$cfg/settings")" == 10.20.7.98\|http\|stellar-backup\|us-east-1 ]]
+DRY_RUN=1
+if dp_minio_rebind 192.168.10.100; then exit 52; fi
+DRY_RUN=0
+ss() { echo busy; }
+if dp_minio_rebind 192.168.10.100; then exit 53; fi
+ss() { :; }
+# Failed restart restores all four files, then a successful retry updates them.
+oldsum=$(sha256sum "$cfg/settings" "$cfg/setup-complete" "$cfg/server.env" "$cfg/connection.txt")
+systemctl() { [[ "$1" != restart ]]; }
+if dp_minio_rebind 192.168.10.100; then exit 54; fi
+[[ "$(sha256sum "$cfg/settings" "$cfg/setup-complete" "$cfg/server.env" "$cfg/connection.txt")" == "$oldsum" ]]
+systemctl() { return 0; }
+dp_minio_rebind 192.168.10.100
+[[ "$(dp_minio_existing_settings "$cfg")" == 192.168.10.100\|http\|stellar-backup\|us-east-1 ]]
+[[ "$(grep -v '^Endpoint URL:' "$cfg/connection.txt")" == "$before" ]]
+[[ "$(cat "$fixture/data/object")" == backup-data ]]
+grep -qx 'MINIO_ROOT_PASSWORD=unchanged' "$cfg/server.env"
+dp_minio_rebind 192.168.10.100
+''')
+bash(helpers+fn("dp_minio_rebind_menu")+mock+r'''
+dp_minio_existing_settings() { echo '10.20.7.98|http|stellar-backup|us-east-1'; }
+dp_minio_rebind() { exit 98; }
+dp_minio_rebind_menu
+whiptail_yesno() { return 1; }
+rc=0; dp_minio_rebind_menu || rc=$?
+[[ "$rc" == 2 ]]
+''')
+print("PASS existing MinIO IP rebind, rollback, active-connection refusal, DRY_RUN, credential/data preservation")
