@@ -270,3 +270,53 @@ if dp_cluster_persist_vfs; then exit 50; fi
 [[ "$(sha256sum "$cfg")" == "$before" ]]
 ''')
 print('PASS strict VF IOMMU isolation and scoped, idempotent persistence')
+
+# Redeployment uses the original XML-backed disk after a VM rename and an
+# absolute deploy-script path even when the working directory changes.
+bash(fn(dp,'dp_resolve_deploy_script') + r'''
+t=$(mktemp -d); trap 'rm -rf -- "$t"' EXIT
+cd "$t"; printf '#!/bin/bash\necho ok\n' > deploy.sh
+p=$(dp_resolve_deploy_script ./deploy.sh)
+mkdir images; cd images
+[[ "$(bash "$p")" == ok ]]
+ln -s "$p" linked
+if dp_resolve_deploy_script linked; then exit 51; fi
+''')
+import os
+import xml.etree.ElementTree as ET
+artifact_py=fn(dp,'dp_vm_artifact_manifest').split("<<'DP_ARTIFACT_PY'\n",1)[1].split('\nDP_ARTIFACT_PY',1)[0]
+ns={}
+exec(compile(artifact_py.rsplit('\ntry:\n    files, directory = manifest',1)[0],'<artifact-manifest>','exec'),ns)
+with tempfile.TemporaryDirectory(prefix='dp-rename-artifacts-') as temp:
+    base=Path(temp)/'images'; directory=base/'dl-master'; directory.mkdir(parents=True)
+    disk=directory/'dl-master.raw'; disk.write_bytes(b'disk')
+    companion=directory/'dl-master.xml'; companion.write_text('xml')
+    def xml(path):
+        x=ET.Element('domain'); ds=ET.SubElement(x,'devices'); d=ET.SubElement(ds,'disk',device='disk',type='file')
+        ET.SubElement(d,'target',dev='vda'); ET.SubElement(d,'source',file=str(path))
+        return x
+    foreign=base/'foreign.raw'; foreign.write_bytes(b'other')
+    roots={'dl-worker1':disk,'da-master':foreign}
+    def vir(*args):
+        if args[0]=='list': return '\n'.join(roots)
+        if args[0]=='domstate': return 'shut off'
+        return ET.tostring(xml(roots[args[1]]),encoding='unicode')
+    ns['vir']=vir
+    files, folder=ns['manifest']('dl-worker1',temp)
+    assert set(files)=={disk,companion} and folder==directory
+    def reject():
+        try: ns['manifest']('dl-worker1',temp)
+        except (ValueError,OSError): return
+        raise AssertionError('unsafe artifact accepted')
+    roots['da-master']=disk; reject(); roots['da-master']=foreign
+    rogue=directory/'foreign.txt'; rogue.write_text('x'); reject(); rogue.unlink()
+    rogue=base/'hardlink'; os.link(disk,rogue); reject(); rogue.unlink()
+    companion.unlink(); companion.symlink_to(foreign); reject(); companion.unlink()
+    companion.write_text('xml')
+    assert disk.exists() and foreign.exists()
+for name in ('step_10_dl_master_deploy_v621','step_11_da_master_deploy_v621','step_10_dl_master_deploy','step_11_da_master_deploy'):
+    body=fn(dp,name)
+    assert body.index('dp_resolve_deploy_script') < body.index('dp_deploy_preflight')
+assert 'dp_vm_artifact_manifest' in fn(dp,'dp_deploy_preflight')
+assert 'dp_vm_artifact_manifest' in fn(dp,'cleanup_dl_da_vm_and_images')
+print('PASS P1 absolute deploy path and renamed XML-backed disk manifest, shared/foreign/linked artifact refusal')

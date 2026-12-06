@@ -1947,6 +1947,95 @@ PYVERIFY
 }
 # END DP hardware compatibility helpers
 
+# Resolve the selected script before any confirmation or change of CWD.
+dp_resolve_deploy_script() {
+  [[ -f "$1" && ! -L "$1" && -s "$1" ]] || return 1
+  realpath -e -- "$1"
+}
+
+# Produce a validated manifest of installer-owned files for one exact domain.
+# The root disk's XML path, not its current domain name, identifies its directory.
+# Never credit or remove a shared, external, linked or unrecognized artifact.
+dp_vm_artifact_manifest() {
+  python3 - "$1" "$2" <<'DP_ARTIFACT_PY'
+import os, pathlib, re, stat, subprocess, sys, xml.etree.ElementTree as E
+def vir(*args):
+    return subprocess.check_output(["virsh", *args], text=True, env={**os.environ, "LC_ALL": "C"})
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+def documents(name):
+    yield E.fromstring(vir("dumpxml", name, "--inactive"))
+    if vir("domstate", name).strip() != "shut off":
+        yield E.fromstring(vir("dumpxml", name))
+def root_disk(xml):
+    disks = [d for d in xml.findall("devices/disk") if d.get("device") == "disk"
+             and d.find("target") is not None and d.find("target").get("dev") == "vda"]
+    require(len(disks) == 1 and disks[0].get("type") == "file", "expected one file-backed vda")
+    d = disks[0]
+    require(not d.findall(".//backingStore/source"), "backing chain is not installer-owned")
+    source = d.find("source")
+    require(source is not None and source.get("file"), "missing root source")
+    return pathlib.Path(source.get("file"))
+def manifest(name, install):
+    role = name.split("-", 1)[0]
+    valid = re.compile(role + r"-[A-Za-z0-9][A-Za-z0-9.-]*")
+    require(role in ("dl", "da") and valid.fullmatch(name) and ".." not in name, "bad domain name")
+    base = pathlib.Path(install) / "images"
+    require(str(base.resolve(strict=True)) == str(base) and base.is_dir(), "unsafe image directory")
+    names = vir("list", "--all", "--name").split()
+    require(name in names, "domain not found")
+    roots = [root_disk(x) for x in documents(name)]
+    disk = roots[0]
+    require(all(x == disk for x in roots), "live/inactive root paths disagree")
+    require(disk.suffix in (".raw", ".qcow2") and valid.fullmatch(disk.stem)
+            and ".." not in disk.stem, "unrecognized root filename")
+    require(disk.parent == base or disk.parent == base / disk.stem, "root outside installer layout")
+    require(disk.resolve(strict=True) == disk, "linked root path")
+    device = base.stat().st_dev
+    directory = disk.parent if disk.parent != base else None
+    if directory:
+        require(directory.stat().st_dev == device and not directory.is_mount(), "nested mount")
+        allowed = {disk.name, disk.stem + ".log", disk.stem + ".xml", disk.stem + "-cidata.iso"}
+        files = sorted(directory.iterdir())
+        require(all(f.name in allowed for f in files), "unrecognized files in VM directory")
+    else:
+        files = [disk]
+        for suffix in (".log", ".xml", "-cidata.iso"):
+            f = base / (disk.stem + suffix)
+            if os.path.lexists(f):
+                files.append(f)
+    require(disk in files, "root file missing")
+    require(all(not any(c in str(f) for c in ("\n", "\r", "\t")) for f in files), "unsafe path delimiter")
+    for f in files:
+        st = f.lstat()
+        require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_dev == device
+                and f.resolve(strict=True) == f and not f.is_mount(), "non-exclusive or unsafe artifact")
+    owned = set(files)
+    for other in names:
+        if other == name:
+            continue
+        for xml in documents(other):
+            for source in xml.findall(".//source"):
+                for key in ("file", "dev"):
+                    value = source.get(key)
+                    if value:
+                        path = pathlib.Path(value).resolve()
+                        require(path not in owned and (directory is None or directory not in path.parents),
+                                "another domain references VM artifacts")
+    return files, directory
+try:
+    files, directory = manifest(sys.argv[1], sys.argv[2])
+    for f in files:
+        print("F\t" + str(f))
+    if directory:
+        print("D\t" + str(directory))
+except (OSError, subprocess.CalledProcessError, E.ParseError, ValueError) as e:
+    print("VM artifact validation failed: " + str(e), file=sys.stderr)
+    sys.exit(1)
+DP_ARTIFACT_PY
+}
+
 dp_deploy_preflight() {
   local role="$1" vm="$2" image="$3" script="$4" dir="$5" disk="$6" rootlv plan budget required available reclaimed=0 old name
   [[ "$role" == DL || "$role" == DA ]] || return 1
@@ -1969,13 +2058,15 @@ dp_deploy_preflight() {
       *) log '[ERROR] Unrelated VM on dedicated DP host.'; return 1 ;;
     esac
     if [[ "$name" == "${role,,}"-* && "$name" =~ ^(dl|da)-[A-Za-z0-9][A-Za-z0-9.-]*$ ]]; then
-      local path="$dir/images/$name" bytes
-      [[ ! -L "$path" ]] || return 1
-      if [[ -d "$path" ]]; then
-        bytes=$(du -s -B1 -- "$path" | awk '{print $1}') || return 1
+      local manifest kind path bytes
+      manifest=$(dp_vm_artifact_manifest "$name" "$dir") || return 1
+      while IFS=$'\t' read -r kind path; do
+        [[ "$kind" == F ]] || continue
+        [[ "$path" != "$script" && "$path" != "$image" ]] || return 1
+        bytes=$(stat -c '%b' -- "$path") || return 1
         [[ "$bytes" =~ ^[0-9]+$ ]] || return 1
-        reclaimed=$((reclaimed+bytes))
-      fi
+        reclaimed=$((reclaimed+bytes*512))
+      done <<< "$manifest"
     fi
   done <<< "$old"
   required=$((disk*1073741824)); ((available+reclaimed >= required)) || { log '[ERROR] Insufficient VM root storage.'; return 1; }
@@ -6673,6 +6764,13 @@ step_07_lvm_storage() {
     if [[ ${selected_devices[$(readlink -f "$p")]+x} ]]; then old_pvs+=("$p"); fi
   done <<< "$rows"
   for vm in "${vms[@]}"; do
+    case "$vm" in
+      dl-*) dp_verify_mount /stellar/dl lv_dl_root && dp_vm_artifact_manifest "$vm" /stellar/dl >/dev/null || return 1 ;;
+      da-*) dp_verify_mount /stellar/da lv_da_root && dp_vm_artifact_manifest "$vm" /stellar/da >/dev/null || return 1 ;;
+      *) return 1 ;;
+    esac
+  done
+  for vm in "${vms[@]}"; do
     cleanup_dl_da_vm_and_images "$vm" /stellar/dl /stellar/da 0 || return 1
   done
   [[ -z "$(virsh list --all --name)" ]] || { log '[ERROR] A VM still exists; refusing volume reset.'; return 1; }
@@ -8570,7 +8668,7 @@ step_10_dl_master_deploy_v621() {
   local c
   for c in "${DP_SCRIPT_PATH_CANDIDATES[@]}"; do
     if [[ -f "${c}" ]]; then
-      DP_SCRIPT_PATH="${c}"
+      DP_SCRIPT_PATH=$(dp_resolve_deploy_script "${c}") || return 1
       break
     fi
   done
@@ -8903,7 +9001,7 @@ step_11_da_master_deploy_v621() {
   local c
   for c in "${DP_SCRIPT_PATH_CANDIDATES[@]}"; do
     if [[ -f "${c}" ]]; then
-      DP_SCRIPT_PATH="${c}"
+      DP_SCRIPT_PATH=$(dp_resolve_deploy_script "${c}") || return 1
       break
     fi
   done
@@ -11246,18 +11344,23 @@ cleanup_dl_da_vm_and_images() {
   case "$vm_name" in dl-*) install_dir="$dl_install_dir";; da-*) install_dir="$da_install_dir";; *) return 1;; esac
   [[ "$install_dir" == /stellar/dl || "$install_dir" == /stellar/da ]] || return 1
   if [[ "$dry_run" == 1 ]]; then log "[DRY-RUN] Remove confirmed VM $vm_name and its image directory."; return 0; fi
-  local image_dir="$install_dir/images"
-  [[ ! -L "$image_dir" && ! -L "$image_dir/$vm_name" ]] || return 1
-  if virsh dominfo "$vm_name" >/dev/null 2>&1; then
-    state=$(LC_ALL=C virsh domstate "$vm_name") || return 1
-    if [[ "$state" != 'shut off' ]]; then virsh destroy "$vm_name" || return 1; fi
-    virsh undefine "$vm_name" --nvram || virsh undefine "$vm_name" || return 1
-  fi
-  local names
+  local manifest kind path names rootlv
+  if [[ "$vm_name" == dl-* ]]; then rootlv=lv_dl_root; else rootlv=lv_da_root; fi
+  dp_verify_mount "$install_dir" "$rootlv" || return 1
+  manifest=$(dp_vm_artifact_manifest "$vm_name" "$install_dir") || return 1
+  state=$(LC_ALL=C virsh domstate "$vm_name") || return 1
+  if [[ "$state" != 'shut off' ]]; then virsh destroy "$vm_name" || return 1; fi
+  [[ "$(dp_vm_artifact_manifest "$vm_name" "$install_dir")" == "$manifest" ]] || return 1
+  virsh undefine "$vm_name" --nvram || virsh undefine "$vm_name" || return 1
   names=$(virsh list --all --name) || return 1
   if grep -Fxq "$vm_name" <<< "$names"; then return 1; fi
-  rm -rf -- "$image_dir/$vm_name" || return 1
-  rm -f -- "$image_dir/$vm_name.raw" "$image_dir/$vm_name.log" || return 1
+  while IFS=$'\t' read -r kind path; do
+    case "$kind" in
+      F) rm -f -- "$path" || return 1 ;;
+      D) rmdir -- "$path" || return 1 ;;
+      *) return 1 ;;
+    esac
+  done <<< "$manifest"
 }
 
 ###############################################################################
@@ -11368,7 +11471,7 @@ step_10_dl_master_deploy() {
     local c
     for c in "${DP_SCRIPT_PATH_CANDIDATES[@]}"; do
         if [ -f "${c}" ]; then
-            DP_SCRIPT_PATH="${c}"
+            DP_SCRIPT_PATH=$(dp_resolve_deploy_script "${c}") || return 1
             break
         fi
     done
@@ -11734,7 +11837,7 @@ step_11_da_master_deploy() {
     local c
     for c in "${DP_SCRIPT_PATH_CANDIDATES[@]}"; do
         if [ -f "${c}" ]; then
-            DP_SCRIPT_PATH="${c}"
+            DP_SCRIPT_PATH=$(dp_resolve_deploy_script "${c}") || return 1
             break
         fi
     done
