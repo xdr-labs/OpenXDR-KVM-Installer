@@ -14579,7 +14579,6 @@ dp_minio_validation() {
   else
     installer_validation_item FAIL MINIO 'MinIO service, storage or readiness failed.'
   fi
-  installer_validation_item WARN MINIO-TLS 'Unencrypted HTTP; isolated trusted networks only.'
 }
 
 
@@ -14815,7 +14814,6 @@ step_14_configure_minio_backup() {
     return 1
   fi
   if ! whiptail_yesno 'STEP 14 - Confirm fresh MinIO install' "Endpoint: $scheme://$ip:9000\nBucket: $bucket\nRegion: $region\nData: /stellar-backup\nUse a dedicated empty mounted filesystem if possible. Verify capacity and ACLs. Fresh installation only.\nContinue?"; then return 2; fi
-  if ! whiptail_yesno 'STEP 14 - HTTP WARNING' 'Backup data is unencrypted in transit. Proceed on isolated trusted network only?'; then return 2; fi
   if [[ "${DRY_RUN:-1}" == 1 ]]; then
     whiptail_msgbox 'STEP 14 - DRY RUN' 'Would download and verify MinIO and mc, install the service, create private bucket/account and test S3 operations. No changes applied.'
     return 0
