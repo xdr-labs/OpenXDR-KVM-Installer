@@ -904,6 +904,7 @@ installer_validation_report() {
           done
         fi
       fi
+      if command -v dp_boot_recovery_validation >/dev/null; then dp_boot_recovery_validation; fi
       if command -v dp_minio_validation >/dev/null; then
         dp_minio_validation
       else

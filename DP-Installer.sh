@@ -931,6 +931,7 @@ installer_validation_report() {
           done
         fi
       fi
+      if command -v dp_boot_recovery_validation >/dev/null; then dp_boot_recovery_validation; fi
       if command -v dp_minio_validation >/dev/null; then
         dp_minio_validation
       else
@@ -6850,6 +6851,279 @@ step_07_lvm_storage() {
   return 0
 }
 
+dp_oom_recorder_content() {
+  cat <<'EOF'
+#!/bin/bash
+exec python3 - "$@" <<'OOM_RECOVERY_PY'
+import fcntl, json, os, pathlib, re, stat, subprocess, sys, tempfile, time
+RUN = pathlib.Path("/run/libvirt/qemu")
+LOCK = pathlib.Path("/run/xdr-installer/installer.lock")
+PENDING = pathlib.Path("/root/xdr-installer/state/rename-vm.pending")
+NAME = re.compile(r"(?:dl|da)-(?:master|worker[1-9][0-9]{0,5})")
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+MAX_AGE_US = 600_000_000
+
+def read_safe(p, limit=8192):
+    fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        m = os.fstat(f.fileno())
+        if not stat.S_ISREG(m.st_mode) or m.st_uid != 0 or m.st_nlink != 1:
+            raise ValueError("Untrusted runtime record")
+        b = f.read(limit+1)
+        if len(b)>limit: raise ValueError("Oversized runtime record")
+        return b.decode()
+
+def atomic(p, data):
+    fd, tmp = tempfile.mkstemp(prefix="."+p.name+".", dir=p.parent)
+    try:
+        with os.fdopen(fd,"w") as f:
+            os.fchmod(f.fileno(),0o600); f.write(data); f.flush(); os.fsync(f.fileno())
+        os.replace(tmp,p)
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
+
+def vir(*args):
+    return subprocess.check_output(["virsh","-c","qemu:///system",*args],
+        text=True,stderr=subprocess.DEVNULL,timeout=30,env={**os.environ,"LC_ALL":"C"}).strip()
+
+def boot():
+    return pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+def mono():
+    return time.monotonic_ns()//1000
+
+def identity(pid):
+    p=pathlib.Path("/proc")/str(pid)
+    cmd=(p/"cmdline").read_bytes().split(b"\0")
+    if not cmd or not pathlib.Path(os.fsdecode(cmd[0])).name.startswith("qemu-system-"):
+        raise ValueError("Not a QEMU process")
+    uuid=cmd[cmd.index(b"-uuid")+1].decode()
+    if not UUID.fullmatch(uuid): raise ValueError("Invalid QEMU UUID")
+    start=int((p/"stat").read_text().rsplit(")",1)[1].split()[19])
+    cg=(p/"cgroup").read_text().splitlines()
+    cgroups=[x.split(":",2)[2] for x in cg if x.count(":")>=2]
+    cgroups=sorted(set(x for x in cgroups if x!="/" and x.startswith("/")))
+    if not cgroups: raise ValueError("No QEMU cgroup identity")
+    return uuid, start, cgroups
+
+def record(name):
+    if not NAME.fullmatch(name): return
+    for _ in range(60):
+        try:
+            pid=int(read_safe(RUN/(name+".pid"),128).strip())
+            if pid<=1: raise ValueError("Invalid PID")
+            u,start,cgroups=identity(pid)
+            # The hook launches this asynchronously; avoid accepting a PID
+            # from a different domain or a previous launch.
+            if vir("domuuid",name)!=u or vir("domstate",u)!="running":
+                raise ValueError("Domain not running")
+            if identity(pid)!=(u,start,cgroups) or int(read_safe(RUN/(name+".pid"),128))!=pid:
+                raise ValueError("QEMU identity changed")
+            r={"version":1,"name":name,"pid":pid,"uuid":u,"boot":boot(),"start_ticks":start,
+               "recorded_us":mono(),"cgroups":cgroups}
+            atomic(RUN/(name+".lkg"),str(pid)+"\n")
+            atomic(RUN/(name+".lkg.meta.json"),json.dumps(r)+"\n")
+            return
+        except (OSError,ValueError,IndexError,subprocess.SubprocessError):
+            time.sleep(5)
+    raise SystemExit(1)
+
+def matching_event(r, entries, now, current_boot):
+    # Require the exact current boot, a bounded fresh kernel event AFTER the
+    # last observed identity, exact PID and exact QEMU cgroup. A generic
+    # "Killed process" line or PID prefix is never enough.
+    try:
+        if (r["version"]!=1 or r["boot"]!=current_boot or
+            type(r["pid"]) is not int or r["pid"]<=1 or
+            type(r["start_ticks"]) is not int or r["start_ticks"]<=0 or
+            type(r["recorded_us"]) is not int or r["recorded_us"]>now or
+            not UUID.fullmatch(r["uuid"]) or not NAME.fullmatch(r["name"]) or
+            not isinstance(r["cgroups"],list) or not r["cgroups"]): return False
+        for x in entries:
+            if x.get("_BOOT_ID","")!=current_boot.replace("-",""): continue
+            ts=int(x.get("__MONOTONIC_TIMESTAMP","0"))
+            if not max(r["recorded_us"],now-MAX_AGE_US)<=ts<=now: continue
+            m=re.search(r"(?:^| )oom-kill:.*(?:^|,)task_memcg=([^,]+),task=(qemu-system[^,]*),pid=([0-9]+)(?:,|$)",x.get("MESSAGE",""))
+            if m and int(m[3])==r["pid"] and m[1] in r["cgroups"]:
+                return True
+    except (KeyError,TypeError,ValueError): pass
+    return False
+
+def recover():
+    # Coordinate with the same global lock as the Installer. Do not restart
+    # while deployment/rename is active. Missing or unsafe state => no action.
+    if not LOCK.parent.exists():
+        LOCK.parent.mkdir(mode=0o700,exist_ok=True)
+    m=LOCK.parent.lstat()
+    if not stat.S_ISDIR(m.st_mode) or m.st_uid!=0 or m.st_mode&0o077:return
+    fd=os.open(LOCK,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,"w") as lock:
+        m=os.fstat(lock.fileno())
+        if not stat.S_ISREG(m.st_mode) or m.st_uid!=0 or m.st_nlink!=1:return
+        try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:return
+        if PENDING.exists() or PENDING.is_symlink():return
+        try:
+            output=subprocess.check_output(["journalctl","-k","-b","--since=-10 minutes","-o","json","--no-pager"],
+                text=True,timeout=20,stderr=subprocess.DEVNULL)
+            entries=[json.loads(x) for x in output.splitlines() if x]
+        except (OSError,ValueError,subprocess.SubprocessError):return
+        for file in RUN.glob("*.lkg.meta.json"):
+            name=file.name.removesuffix(".lkg.meta.json")
+            if not NAME.fullmatch(name):continue
+            try:
+                r=json.loads(read_safe(file)); pid=int(read_safe(RUN/(name+".lkg"),128))
+                if r["name"]!=name or r["pid"]!=pid or not matching_event(r,entries,mono(),boot()):continue
+                if (pathlib.Path("/proc")/str(pid)).exists():continue
+                if any((RUN/(name+x)).exists() or (RUN/(name+x)).is_symlink() for x in (".pid",".xml")):continue
+                u=r["uuid"]
+                if vir("domuuid",name)!=u or vir("domstate",u,"--reason")!="shut off (crashed)":continue
+                if PENDING.exists() or read_safe(file)!=json.dumps(r)+"\n":continue
+                # Consume the event before starting, so a failed start never
+                # loops against a stale event. New hook writes fresh identity.
+                file.unlink()
+                vir("start",u)
+            except (OSError,KeyError,ValueError,subprocess.SubprocessError):
+                continue
+
+def main():
+    if os.geteuid()!=0:raise SystemExit(1)
+    if len(sys.argv)!=2:raise SystemExit(2)
+    if sys.argv[1]=="--recover":recover()
+    else:record(sys.argv[1])
+
+if __name__=="__main__":main()
+OOM_RECOVERY_PY
+EOF
+}
+
+dp_oom_checker_content() {
+  cat <<'EOF'
+#!/bin/bash
+# Legacy numeric-only LKG records are intentionally not sufficient for recovery.
+exec /usr/bin/last_known_good_pid --recover
+EOF
+}
+
+# Install only the two recovery executables; safe to refresh running domains
+# without reapplying NAT hooks, stopping guests, or changing cluster mode.
+dp_install_oom_helpers() {
+  local file tmp renderer names name
+  if [[ "${DRY_RUN:-1}" == 1 ]]; then
+    log '[DRY-RUN] Would update OOM recovery helpers and record running DL/DA identities.'
+    return 0
+  fi
+  [[ "$EUID" == 0 ]] || return 1
+  names=$(virsh -c qemu:///system list --name) || return 1
+  for file in /usr/bin/check_vm_state /usr/bin/last_known_good_pid; do
+    if [[ -e "$file" || -L "$file" ]]; then
+      [[ -f "$file" && ! -L "$file" && "$(stat -c '%u:%h' "$file")" == 0:1 ]] || return 1
+    fi
+  done
+  # Atomic replacement avoids partially written executables during cron.
+  for file in /usr/bin/last_known_good_pid /usr/bin/check_vm_state; do
+    renderer=dp_oom_recorder_content
+    [[ "$file" != /usr/bin/check_vm_state ]] || renderer=dp_oom_checker_content
+    tmp=$(mktemp /usr/bin/.xdr-oom.XXXXXX) || return 1
+    if ! "$renderer" > "$tmp" || ! bash -n "$tmp" || ! chmod 0755 "$tmp" || ! mv -T -- "$tmp" "$file"; then
+      rm -f -- "$tmp"; return 1
+    fi
+  done
+  while IFS= read -r name; do
+    [[ "$name" =~ ^(dl|da)-(master|worker[1-9][0-9]{0,5})$ ]] || continue
+    # Skip paused/nonrunning guests; normal start hook records them later.
+    [[ "$(LC_ALL=C virsh -c qemu:///system domstate "$name")" == running ]] || continue
+    timeout 25 /usr/bin/last_known_good_pid "$name" || { log "[ERROR] Cannot record live QEMU identity: $name"; return 1; }
+  done <<< "$names"
+  log '[STEP 08] OOM helpers updated; running DL/DA identities recorded.'
+}
+
+# Remove only the exact old generated VF assignment, never rename or trigger NICs.
+# A persistent retry marker ensures a failed initramfs rebuild is not forgotten.
+dp_cluster_clean_early_vf_rules() {
+  local pf cfg expected post backup marker file rc
+  [[ "${CLUSTER_NIC_TYPE:-BRIDGE}" == SRIOV ]] || return 0
+  [[ "${DRY_RUN:-1}" == 0 ]] || return 0
+  [[ "$EUID" == 0 ]] || return 1
+  pf=$(dp_cluster_pf_path) || return 1
+  cfg=/etc/network/interfaces.d/00-cltr0.cfg
+  post=$(dp_cluster_vf_postup "${pf##*/}" "${CLTR0_NUMVFS:-2}") || return 1
+  expected=$'auto cltr0\niface cltr0 inet manual\n'"$post"
+  [[ "$(cat "$cfg")" == "$expected" ]] || return 1
+  marker="$STATE_DIR/vf-initramfs.pending"
+  backup=$(mktemp -d /root/xdr-vf-boot-backup.XXXXXX) || return 1
+  # Preflight both files before writing either. Preserve all unrelated rules.
+  rc=0
+  python3 - "${pf##*/}" "${CLTR0_NUMVFS:-2}" "$backup" "$marker" <<'DP_VF_RULES_PY' || rc=$?
+import os,pathlib,re,stat,sys,tempfile
+pci,num,backup,marker=sys.argv[1:]
+paths=[pathlib.Path(d)/"99-custom-ifnames.rules" for d in ("/etc/udev/rules.d","/usr/lib/udev/rules.d")]
+old=f'ACTION=="add", SUBSYSTEM=="net", KERNELS=="{pci}", NAME:="cltr0", ATTR{{device/sriov_numvfs}}="{num}"'
+new=old.split(", ATTR{",1)[0]
+changes=[]
+for p in paths:
+    m=p.lstat()
+    if not stat.S_ISREG(m.st_mode) or m.st_uid!=0 or m.st_nlink!=1 or m.st_mode&0o022:raise SystemExit(1)
+    text=p.read_text()
+    if not text.startswith("# XDR Installer persistent interface names (declarative)\n"):raise SystemExit(1)
+    lines=text.splitlines()
+    if lines.count(old)+lines.count(new)!=1:raise SystemExit(1)
+    if any("sriov_numvfs" in l and l!=old for l in lines):raise SystemExit(1)
+    if old in lines:changes.append((p,m,text,text.replace(old+"\n",new+"\n")))
+if not changes:raise SystemExit(0)
+# Root-only recovery copies and durable intent before touching rules.
+for p,m,text,newtext in changes:
+    (pathlib.Path(backup)/("etc.rules" if str(p).startswith("/etc/") else "usr.rules")).write_text(text)
+fd=os.open(marker,os.O_CREAT|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+os.close(fd)
+for p,m,text,newtext in changes:
+    if p.read_text()!=text:raise SystemExit(1)
+    fd,tmp=tempfile.mkstemp(prefix=".xdr-vf-",dir=p.parent)
+    try:
+        with os.fdopen(fd,"w") as f:
+            os.fchmod(f.fileno(),stat.S_IMODE(m.st_mode));f.write(newtext);f.flush();os.fsync(f.fileno())
+        os.replace(tmp,p)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+DP_VF_RULES_PY
+  ((rc==0)) || { log "[ERROR] VF rule migration refused or failed. Backup: $backup"; return 1; }
+  if [[ -e "$marker" ]]; then
+    udevadm control --reload-rules || return 1
+    update-initramfs -u -k all || { log '[ERROR] Initramfs rebuild failed; retry before reboot.'; return 1; }
+    rm -f -- "$marker"
+    log "[STEP 12] Legacy early VF creation removed; initramfs rebuilt. Backup: $backup"
+  fi
+}
+
+dp_boot_recovery_validation() {
+  local f routes
+  if routes=$(LC_ALL=C ip -4 route show table rt_mgt 2>&1) || [[ "$routes" == *'FIB table does not exist'* ]]; then
+    installer_validation_item OK DP-RT-MGT 'Management routing table name is recognized.'
+  else
+    installer_validation_item FAIL DP-RT-MGT 'Management routing table name is missing or invalid.' 'Run STEP 08 before reboot.'
+  fi
+  if cmp -s /usr/bin/last_known_good_pid <(dp_oom_recorder_content) &&
+     cmp -s /usr/bin/check_vm_state <(dp_oom_checker_content) &&
+     [[ -x /usr/bin/last_known_good_pid && -x /usr/bin/check_vm_state ]]; then
+    installer_validation_item OK DP-OOM 'Current OOM recovery helpers installed.'
+  else
+    installer_validation_item WARN DP-OOM 'OOM recovery helpers need updating.' 'Run STEP 08.'
+  fi
+  if [[ "${CLUSTER_NIC_TYPE:-BRIDGE}" == SRIOV ]]; then
+    local pf post expected
+    if pf=$(dp_cluster_pf_path) && post=$(dp_cluster_vf_postup "${pf##*/}" "${CLTR0_NUMVFS:-2}") &&
+       expected=$'auto cltr0\niface cltr0 inet manual\n'"$post" &&
+       [[ "$(cat /etc/network/interfaces.d/00-cltr0.cfg 2>/dev/null)" == "$expected" &&
+          -f /etc/udev/rules.d/99-custom-ifnames.rules && -f /usr/lib/udev/rules.d/99-custom-ifnames.rules &&
+          ! -e "$STATE_DIR/vf-initramfs.pending" ]] &&
+       ! grep -qs 'sriov_numvfs' /etc/udev/rules.d/99-custom-ifnames.rules /usr/lib/udev/rules.d/99-custom-ifnames.rules; then
+      installer_validation_item OK DP-VF-BOOT 'Cluster VF initialization is configured after interface UP.'
+    else
+      installer_validation_item WARN DP-VF-BOOT 'Cluster VF boot configuration needs updating.' 'Run STEP 12 before reboot.'
+    fi
+  fi
+}
+
 step_08_libvirt_hooks() {
   log "[STEP 08] Install libvirt hooks (/etc/libvirt/hooks/network, /etc/libvirt/hooks/qemu)"
   load_config
@@ -7224,177 +7498,7 @@ sys.stdout.write(text)
 
   local _DRY="${DRY_RUN:-0}"
 
-  # 1) Create /usr/bin/last_known_good_pid (per docs)
-  log "[STEP 08] Creating /usr/bin/last_known_good_pid script"
-  if [[ "${_DRY}" -eq 1 ]]; then
-    log "[DRY-RUN] Would create /usr/bin/last_known_good_pid script"
-  else
-    local last_known_good_pid_content
-    last_known_good_pid_content=$(cat <<'EOF'
-#!/bin/bash
-exec python3 - "$@" <<'OOM_RECOVERY_PY'
-import fcntl, json, os, pathlib, re, stat, subprocess, sys, tempfile, time
-RUN = pathlib.Path("/run/libvirt/qemu")
-LOCK = pathlib.Path("/run/xdr-installer/installer.lock")
-PENDING = pathlib.Path("/root/xdr-installer/state/rename-vm.pending")
-NAME = re.compile(r"(?:dl|da)-(?:master|worker[1-9][0-9]{0,5})")
-UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-MAX_AGE_US = 600_000_000
-
-def read_safe(p, limit=8192):
-    fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as f:
-        m = os.fstat(f.fileno())
-        if not stat.S_ISREG(m.st_mode) or m.st_uid != 0 or m.st_nlink != 1:
-            raise ValueError("Untrusted runtime record")
-        b = f.read(limit+1)
-        if len(b)>limit: raise ValueError("Oversized runtime record")
-        return b.decode()
-
-def atomic(p, data):
-    fd, tmp = tempfile.mkstemp(prefix="."+p.name+".", dir=p.parent)
-    try:
-        with os.fdopen(fd,"w") as f:
-            os.fchmod(f.fileno(),0o600); f.write(data); f.flush(); os.fsync(f.fileno())
-        os.replace(tmp,p)
-    finally:
-        if os.path.exists(tmp): os.unlink(tmp)
-
-def vir(*args):
-    return subprocess.check_output(["virsh","-c","qemu:///system",*args],
-        text=True,stderr=subprocess.DEVNULL,timeout=30,env={**os.environ,"LC_ALL":"C"}).strip()
-
-def boot():
-    return pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-
-def mono():
-    return time.monotonic_ns()//1000
-
-def identity(pid):
-    p=pathlib.Path("/proc")/str(pid)
-    cmd=(p/"cmdline").read_bytes().split(b"\0")
-    if not cmd or not pathlib.Path(os.fsdecode(cmd[0])).name.startswith("qemu-system-"):
-        raise ValueError("Not a QEMU process")
-    uuid=cmd[cmd.index(b"-uuid")+1].decode()
-    if not UUID.fullmatch(uuid): raise ValueError("Invalid QEMU UUID")
-    start=int((p/"stat").read_text().rsplit(")",1)[1].split()[19])
-    cg=(p/"cgroup").read_text().splitlines()
-    cgroups=[x.split(":",2)[2] for x in cg if x.count(":")>=2]
-    cgroups=sorted(set(x for x in cgroups if x!="/" and x.startswith("/")))
-    if not cgroups: raise ValueError("No QEMU cgroup identity")
-    return uuid, start, cgroups
-
-def record(name):
-    if not NAME.fullmatch(name): return
-    for _ in range(60):
-        try:
-            pid=int(read_safe(RUN/(name+".pid"),128).strip())
-            if pid<=1: raise ValueError("Invalid PID")
-            u,start,cgroups=identity(pid)
-            # The hook launches this asynchronously; avoid accepting a PID
-            # from a different domain or a previous launch.
-            if vir("domuuid",name)!=u or vir("domstate",u)!="running":
-                raise ValueError("Domain not running")
-            if identity(pid)!=(u,start,cgroups) or int(read_safe(RUN/(name+".pid"),128))!=pid:
-                raise ValueError("QEMU identity changed")
-            r={"version":1,"name":name,"pid":pid,"uuid":u,"boot":boot(),"start_ticks":start,
-               "recorded_us":mono(),"cgroups":cgroups}
-            atomic(RUN/(name+".lkg"),str(pid)+"\n")
-            atomic(RUN/(name+".lkg.meta.json"),json.dumps(r)+"\n")
-            return
-        except (OSError,ValueError,IndexError,subprocess.SubprocessError):
-            time.sleep(5)
-    raise SystemExit(1)
-
-def matching_event(r, entries, now, current_boot):
-    # Require the exact current boot, a bounded fresh kernel event AFTER the
-    # last observed identity, exact PID and exact QEMU cgroup. A generic
-    # "Killed process" line or PID prefix is never enough.
-    try:
-        if (r["version"]!=1 or r["boot"]!=current_boot or
-            type(r["pid"]) is not int or r["pid"]<=1 or
-            type(r["start_ticks"]) is not int or r["start_ticks"]<=0 or
-            type(r["recorded_us"]) is not int or r["recorded_us"]>now or
-            not UUID.fullmatch(r["uuid"]) or not NAME.fullmatch(r["name"]) or
-            not isinstance(r["cgroups"],list) or not r["cgroups"]): return False
-        for x in entries:
-            if x.get("_BOOT_ID","")!=current_boot.replace("-",""): continue
-            ts=int(x.get("__MONOTONIC_TIMESTAMP","0"))
-            if not max(r["recorded_us"],now-MAX_AGE_US)<=ts<=now: continue
-            m=re.search(r"(?:^| )oom-kill:.*(?:^|,)task_memcg=([^,]+),task=(qemu-system[^,]*),pid=([0-9]+)(?:,|$)",x.get("MESSAGE",""))
-            if m and int(m[3])==r["pid"] and m[1] in r["cgroups"]:
-                return True
-    except (KeyError,TypeError,ValueError): pass
-    return False
-
-def recover():
-    # Coordinate with the same global lock as the Installer. Do not restart
-    # while deployment/rename is active. Missing or unsafe state => no action.
-    if not LOCK.parent.exists():
-        LOCK.parent.mkdir(mode=0o700,exist_ok=True)
-    m=LOCK.parent.lstat()
-    if not stat.S_ISDIR(m.st_mode) or m.st_uid!=0 or m.st_mode&0o077:return
-    fd=os.open(LOCK,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
-    with os.fdopen(fd,"w") as lock:
-        m=os.fstat(lock.fileno())
-        if not stat.S_ISREG(m.st_mode) or m.st_uid!=0 or m.st_nlink!=1:return
-        try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except BlockingIOError:return
-        if PENDING.exists() or PENDING.is_symlink():return
-        try:
-            output=subprocess.check_output(["journalctl","-k","-b","--since=-10 minutes","-o","json","--no-pager"],
-                text=True,timeout=20,stderr=subprocess.DEVNULL)
-            entries=[json.loads(x) for x in output.splitlines() if x]
-        except (OSError,ValueError,subprocess.SubprocessError):return
-        for file in RUN.glob("*.lkg.meta.json"):
-            name=file.name.removesuffix(".lkg.meta.json")
-            if not NAME.fullmatch(name):continue
-            try:
-                r=json.loads(read_safe(file)); pid=int(read_safe(RUN/(name+".lkg"),128))
-                if r["name"]!=name or r["pid"]!=pid or not matching_event(r,entries,mono(),boot()):continue
-                if (pathlib.Path("/proc")/str(pid)).exists():continue
-                if any((RUN/(name+x)).exists() or (RUN/(name+x)).is_symlink() for x in (".pid",".xml")):continue
-                u=r["uuid"]
-                if vir("domuuid",name)!=u or vir("domstate",u,"--reason")!="shut off (crashed)":continue
-                if PENDING.exists() or read_safe(file)!=json.dumps(r)+"\n":continue
-                # Consume the event before starting, so a failed start never
-                # loops against a stale event. New hook writes fresh identity.
-                file.unlink()
-                vir("start",u)
-            except (OSError,KeyError,ValueError,subprocess.SubprocessError):
-                continue
-
-def main():
-    if os.geteuid()!=0:raise SystemExit(1)
-    if len(sys.argv)!=2:raise SystemExit(2)
-    if sys.argv[1]=="--recover":recover()
-    else:record(sys.argv[1])
-
-if __name__=="__main__":main()
-OOM_RECOVERY_PY
-EOF
-)
-    printf "%s\n" "${last_known_good_pid_content}" | run_cmd "sudo tee /usr/bin/last_known_good_pid >/dev/null" || return 1
-    run_cmd "sudo chmod +x /usr/bin/last_known_good_pid" || return 1
-  fi
-
-
-  # 2) Create /usr/bin/check_vm_state (per docs)
-  log "[STEP 08] Creating /usr/bin/check_vm_state script"
-  if [[ "${_DRY}" -eq 1 ]]; then
-    log "[DRY-RUN] Would create /usr/bin/check_vm_state script"
-  else
-    local check_vm_state_content
-    check_vm_state_content=$(cat <<'EOF'
-#!/bin/bash
-# Legacy numeric-only LKG records are intentionally not sufficient for recovery.
-exec /usr/bin/last_known_good_pid --recover
-EOF
-)
-    printf "%s\n" "${check_vm_state_content}" | run_cmd "sudo tee /usr/bin/check_vm_state >/dev/null" || return 1
-    run_cmd "sudo chmod +x /usr/bin/check_vm_state" || return 1
-  fi
-
+  dp_install_oom_helpers || return 1
 
   # 3) Add cron (run check_vm_state every 5 minutes)
   if [[ "${_DRY}" -eq 1 ]]; then
@@ -9978,6 +10082,7 @@ Do you want to continue?"
     dp_cluster_prepare_vfs || { whiptail_msgbox "STEP 12 - SR-IOV" "VF initialization failed. Check the cluster PF state and kernel log." 12 75; return 1; }
     dp_step12_preflight "$DL_VM" "$DA_VM" SRIOV || return 1
     dp_cluster_persist_vfs || return 1
+    dp_cluster_clean_early_vf_rules || return 1
   fi
 
   if [[ "${_STEP12_DP_VERSION}" == 6.2.1 && "${_DRY}" == 0 ]]; then
@@ -12859,6 +12964,7 @@ Do you want to continue?"
         dp_cluster_prepare_vfs || { whiptail_msgbox "STEP 12 - SR-IOV" "VF initialization failed. Check the cluster PF state and kernel log." 12 75; return 1; }
         dp_step12_preflight "$DL_VM" "$DA_VM" SRIOV || return 1
         dp_cluster_persist_vfs || return 1
+        dp_cluster_clean_early_vf_rules || return 1
       fi
       # Continue with existing SR-IOV logic below
     else

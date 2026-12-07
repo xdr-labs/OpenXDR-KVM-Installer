@@ -320,3 +320,60 @@ for name in ('step_10_dl_master_deploy_v621','step_11_da_master_deploy_v621','st
 assert 'dp_vm_artifact_manifest' in fn(dp,'dp_deploy_preflight')
 assert 'dp_vm_artifact_manifest' in fn(dp,'cleanup_dl_da_vm_and_images')
 print('PASS P1 absolute deploy path and renamed XML-backed disk manifest, shared/foreign/linked artifact refusal')
+
+# Exact legacy udev migration, including retry after a failed initramfs rebuild.
+# Execute the production Python body with temporary rule paths and owner fixture.
+from unittest.mock import patch
+import sys
+vf_code=fn(dp,'dp_cluster_clean_early_vf_rules').split("<<'DP_VF_RULES_PY' || rc=$?\n",1)[1].split('\nDP_VF_RULES_PY',1)[0]
+with tempfile.TemporaryDirectory(prefix='dp-vf-migration-') as tmp:
+    d=Path(tmp)
+    paths=[d/'etc/udev/rules.d',d/'usr/lib/udev/rules.d']
+    for p in paths:p.mkdir(parents=True)
+    backup=d/'backup';backup.mkdir()
+    marker=d/'pending'
+    prefix='# XDR Installer persistent interface names (declarative)\n'
+    row='ACTION=="add", SUBSYSTEM=="net", KERNELS=="0000:5c:00.1", NAME:="cltr0"'
+    legacy=row+', ATTR{device/sriov_numvfs}="2"'
+    other='ACTION=="add", SUBSYSTEM=="net", KERNELS=="0000:84:00.0", NAME:="mgt"\n'
+    files=[p/'99-custom-ifnames.rules' for p in paths]
+    code=vf_code.replace('"/etc/udev/rules.d","/usr/lib/udev/rules.d"',repr(str(paths[0]))+','+repr(str(paths[1]))).replace('m.st_uid!=0','m.st_uid!=os.getuid()').replace('str(p).startswith("/etc/")','"/etc/" in str(p)')
+    def run(expected):
+        try:
+            with patch.object(sys,'argv',['fixture','0000:5c:00.1','2',str(backup),str(marker)]):
+                exec(compile(code,'vf-migration','exec'),{})
+        except SystemExit as exc: assert exc.code==expected
+        else: assert expected==0
+    for f in files:
+        f.write_text(prefix+other+legacy+'\n'); f.chmod(0o644)
+    files[1].write_text(prefix+other+legacy.replace('"2"','"4"')+'\n')
+    run(1)
+    assert legacy in files[0].read_text() and not marker.exists()
+    files[1].write_text(prefix+other+legacy+'\n')
+    run(0)
+    assert marker.exists() and all(f.read_text()==prefix+other+row+'\n' for f in files)
+    assert len(list(backup.iterdir()))==2
+    run(0) # idempotent, retry marker remains
+    assert marker.exists()
+assert 'update-initramfs -u -k all' in fn(dp,'dp_cluster_clean_early_vf_rules')
+assert 'udevadm trigger' not in fn(dp,'dp_cluster_clean_early_vf_rules')
+assert '[[ "${CLUSTER_NIC_TYPE:-BRIDGE}" == SRIOV ]] || return 0' in fn(dp,'dp_cluster_clean_early_vf_rules')
+print('PASS legacy VF rule migration, preflight both files, bridge skip and durable retry')
+
+# Management routing table must exist before libvirt network autostart.
+# Exercise the existing installer helper and its conflict refusal.
+rt=fn(dp,'dp_ensure_rt_mgt')
+bash(rt+r'''
+log() { :; }
+t=$(mktemp -d); trap 'rm -rf -- "$t"' EXIT
+mkdir -p "$t/etc" "$t/usr" "$t/share"
+ip() { case "$*" in *'route show table 100') echo 'Error: ipv4: FIB table does not exist.' >&2; return 2;; *'rule show') :;; *) return 99;; esac; }
+dp_ensure_rt_mgt "$t/etc" "$t/usr" "$t/share"
+[[ "$(cat "$t/etc/rt_tables.d/100-xdr-mgt.conf")" == '100 rt_mgt' ]]
+dp_ensure_rt_mgt "$t/etc" "$t/usr" "$t/share"
+echo '100 other' > "$t/usr/rt_tables"
+if dp_ensure_rt_mgt "$t/etc" "$t/usr" "$t/share"; then exit 91; fi
+''')
+assert 'ip -4 route show table rt_mgt' in fn(dp,'dp_boot_recovery_validation')
+assert 'installer_validation_item FAIL DP-RT-MGT' in fn(dp,'dp_boot_recovery_validation')
+print('PASS persistent management routing table and boot validation')
