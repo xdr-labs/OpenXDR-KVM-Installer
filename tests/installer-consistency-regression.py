@@ -407,6 +407,14 @@ with tempfile.TemporaryDirectory(prefix='dp-saved-fw-') as tmp:
         original=original[:a]+''.join(lines)+original[a:]
     assert ns['plan'](original)==(base,sum(1 for line in original.splitlines() if line not in base.splitlines()))
     assert ns['plan'](base)==(base,0)
+    # Independent fixture: standard libvirt DHCP checksum rule, not generated
+    # from the production allowlist. Other interfaces remain unsupported.
+    dhcp='*mangle\n:POSTROUTING ACCEPT [0:0]\n:LIBVIRT_PRT - [0:0]\n-A POSTROUTING -j LIBVIRT_PRT\n-A LIBVIRT_PRT -o virbr0 -p udp -m udp --dport 68 -j CHECKSUM --checksum-fill\nCOMMIT\n'
+    assert ns['plan'](dhcp)==('*mangle\n:POSTROUTING ACCEPT [0:0]\nCOMMIT\n',3)
+    try:ns['plan'](dhcp.replace('-o virbr0','-o otherbr'))
+    except ValueError:pass
+    else:raise AssertionError('foreign DHCP checksum rule accepted')
+
     for bad in ('-A LIBVIRT_PRT -j DROP','-A PREROUTING -s 10.0.0.0/8 -j LIBVIRT_PRT'):
         candidate=original.replace('*nat\n','*nat\n'+bad+'\n',1)
         try:ns['plan'](candidate)

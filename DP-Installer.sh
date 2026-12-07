@@ -7114,7 +7114,7 @@ chains={"mangle":{"LIBVIRT_PRT":"POSTROUTING"},
                   "LIBVIRT_FWI":"FORWARD","LIBVIRT_FWO":"FORWARD","LIBVIRT_FWX":"FORWARD"}}
 # Exact iptables-save representation for the supported virbr0 /24 NAT network.
 known={
- "mangle":set(),
+ "mangle":{"-A LIBVIRT_PRT -o virbr0 -p udp -m udp --dport 68 -j CHECKSUM --checksum-fill"},
  "nat":{
  "-A LIBVIRT_PRT -s 192.168.122.0/24 -d 224.0.0.0/24 -j RETURN",
  "-A LIBVIRT_PRT -s 192.168.122.0/24 -d 255.255.255.255/32 -j RETURN",
