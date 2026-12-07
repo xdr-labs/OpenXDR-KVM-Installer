@@ -7095,7 +7095,160 @@ DP_VF_RULES_PY
   fi
 }
 
+# Libvirt owns its default-network chains; persisting its generated snapshot
+# creates a second copy on each boot. XDR hook rules are also runtime-owned.
+# Preserve all other administrator rules and ipset ACLs. Refuse unknown contents/references rather than guessing.
+dp_saved_firewall() {
+  local mode="${1:-check}" file="${2:-/etc/iptables/rules.v4}"
+  if [[ "$mode" == apply && "${DRY_RUN:-1}" == 1 ]]; then
+    log '[DRY-RUN] Would remove only known default-network and QEMU runtime rules from saved IPv4 firewall.'
+    return 0
+  fi
+  [[ -e "$file" || -L "$file" ]] || return 0
+  python3 - "$mode" "$file" <<'DP_SAVED_FW_PY'
+import os,re,stat,subprocess,sys,tempfile,pathlib,xml.etree.ElementTree as ET
+mode,path=sys.argv[1:];p=pathlib.Path(path)
+chains={"mangle":{"LIBVIRT_PRT":"POSTROUTING"},
+        "nat":{"LIBVIRT_PRT":"POSTROUTING"},
+        "filter":{"LIBVIRT_INP":"INPUT","LIBVIRT_OUT":"OUTPUT",
+                  "LIBVIRT_FWI":"FORWARD","LIBVIRT_FWO":"FORWARD","LIBVIRT_FWX":"FORWARD"}}
+# Exact iptables-save representation for the supported virbr0 /24 NAT network.
+known={
+ "mangle":{"-A LIBVIRT_PRT -o virbr0 -p udp -m udp --dport 68 -j CHECKSUM --checksum-fill"},
+ "nat":{
+ "-A LIBVIRT_PRT -s 192.168.122.0/24 -d 224.0.0.0/24 -j RETURN",
+ "-A LIBVIRT_PRT -s 192.168.122.0/24 -d 255.255.255.255/32 -j RETURN",
+ "-A LIBVIRT_PRT -s 192.168.122.0/24 ! -d 192.168.122.0/24 -p tcp -j MASQUERADE --to-ports 1024-65535",
+ "-A LIBVIRT_PRT -s 192.168.122.0/24 ! -d 192.168.122.0/24 -p udp -j MASQUERADE --to-ports 1024-65535",
+ "-A LIBVIRT_PRT -s 192.168.122.0/24 ! -d 192.168.122.0/24 -j MASQUERADE"},
+ "filter":{
+ "-A LIBVIRT_FWI -d 192.168.122.0/24 -o virbr0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+ "-A LIBVIRT_FWI -o virbr0 -j REJECT --reject-with icmp-port-unreachable",
+ "-A LIBVIRT_FWO -s 192.168.122.0/24 -i virbr0 -j ACCEPT",
+ "-A LIBVIRT_FWO -i virbr0 -j REJECT --reject-with icmp-port-unreachable",
+ "-A LIBVIRT_FWX -i virbr0 -o virbr0 -j ACCEPT"}}
+for proto in ("tcp","udp"):
+ for chain,iface,ports in (("LIBVIRT_INP","-i",(53,67)),("LIBVIRT_OUT","-o",(53,68))):
+  for port in ports:known["filter"].add(f"-A {chain} {iface} virbr0 -p {proto} -m {proto} --dport {port} -j ACCEPT")
+# These are the exact rules emitted by the managed QEMU hook (all roles).
+# Remove the saved FORWARD accepts as well, so the start hook can insert them
+# above libvirt's reject jumps instead of finding a stale rule below them.
+xdr={"nat":set(),"filter":set()}
+for role,addr,ssh,tcp,udp in (
+ ("dl","192.168.122.2",2222,(*range(6640,6649),8443),()),
+ ("da","192.168.122.3",2223,(8888,8889),(162,)),
+ ("datasensor","192.168.122.4",2224,(514,2055,"5000:6000"),(514,2055,"5000:6000",4789,8472))):
+ xdr["filter"].add(f"-A FORWARD -d {addr}/32 -o virbr0 -j ACCEPT")
+ for proto,ports in (("tcp",(*tcp,ssh)),("udp",udp)):
+  for port in ports:
+   dest=22 if port==ssh else str(port).replace(":","-")
+   xdr["nat"].add(f"-A PREROUTING ! -s {addr}/32 -i mgt -p {proto} -m {proto} --dport {port} -j DNAT --to-destination {addr}:{dest}")
+for port in (80,443):
+ xdr["nat"].add(f"-A PREROUTING -i mgt -p tcp -m set ! --match-set ui src -m tcp --dport {port} -j DNAT --to-destination 192.168.122.2:{port}")
+xdr["nat"].add("-A PREROUTING -i hostmgmt -p tcp -m tcp --dport 443 -j DNAT --to-destination 192.168.122.2:443")
+def plan(data):
+ table=None;out=[];removed=0
+ for line in data.splitlines(keepends=True):
+  x=line.strip()
+  if x.startswith("*"):table=x[1:]
+  if x=="COMMIT":table=None
+  managed=chains.get(table,{})
+  # Match actual chain names, not arbitrary text/comment substrings.
+  if not x or x.startswith("#"):
+   out.append(line);continue
+  if x.startswith(":"):
+   name=x.split()[0][1:]
+   if name in managed:
+    if not re.fullmatch(r":"+name+r" - \[\d+:\d+\]",x):raise ValueError("unexpected libvirt chain declaration")
+    removed+=1;continue
+  elif x.startswith("-A "):
+   if x in xdr.get(table,set()):
+    removed+=1;continue
+   parts=x.split()
+   if parts[1] in managed or any(parts[i] in ("-j","--jump","-g","--goto") and parts[i+1] in managed for i in range(len(parts)-1)):
+    if x not in known.get(table,set()) and x not in {f"-A {parent} -j {name}" for name,parent in managed.items()}:
+     raise ValueError("custom or unsupported rule in saved libvirt chain")
+    removed+=1;continue
+  out.append(line)
+ return "".join(out),removed
+def topology():
+ # Only migrate when the installed hooks can recreate the managed rules.
+ hook=pathlib.Path("/etc/libvirt/hooks/qemu")
+ hst=hook.lstat()
+ if not stat.S_ISREG(hst.st_mode) or hst.st_uid!=0 or hst.st_nlink!=1 or hst.st_mode&0o022 or not hst.st_mode&0o111:raise ValueError("unsafe QEMU hook")
+ h=hook.read_text()
+ if not all(x in h for x in ("xdr_iptables_rule() {","xdr_iptables_rule add FORWARD","xdr_iptables_rule add -t nat PREROUTING","GUEST_IP=192.168.122.2","GUEST_IP=192.168.122.3","GUEST_IP=192.168.122.4")):
+  raise ValueError("run STEP 08 to install the current managed QEMU hook first")
+ subprocess.run(["bash","-n",str(hook)],check=True,timeout=5)
+ # This is deliberately restricted to the one default management NAT network.
+ names=subprocess.check_output(["virsh","-c","qemu:///system","net-list","--all","--name"],text=True,timeout=10).split()
+ if names!=["default"]:raise ValueError("unsupported libvirt network inventory")
+ info=subprocess.check_output(["virsh","-c","qemu:///system","net-info","default"],text=True,timeout=10,env={**os.environ,"LC_ALL":"C"})
+ if not re.search(r"(?m)^Autostart:\s+yes\s*$",info):raise ValueError("default network is not autostarted")
+ root=ET.fromstring(subprocess.check_output(["virsh","-c","qemu:///system","net-dumpxml","default","--inactive"],text=True,timeout=10))
+ f,b=root.find("forward"),root.find("bridge");ips=root.findall("ip")
+ if f is None or f.get("mode")!="nat" or b is None or b.get("name")!="virbr0" or len(ips)!=1 or ips[0].get("address")!="192.168.122.1" or not (ips[0].get("netmask")=="255.255.255.0" or ips[0].get("prefix")=="24"):
+  raise ValueError("unsupported default network topology")
+def main():
+ st=p.lstat()
+ if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_nlink!=1 or st.st_mode&0o022:raise ValueError("unsafe saved firewall file")
+ original=p.read_bytes()
+ candidate,count=plan(original.decode("utf-8"))
+ if not count:print("Saved firewall contains no known libvirt/QEMU runtime rules.");return 0
+ if mode=="check":print(f"Saved firewall contains {count} libvirt/QEMU runtime entries.");return 3
+ topology()
+ if mode=="preview":print(f"Would remove {count} libvirt/QEMU runtime entries; other rules unchanged.");return 0
+ if mode!="apply":raise ValueError("unsupported mode")
+ if os.geteuid()!=0:raise ValueError("root required")
+ # Validate without loading firewall rules. Never reload or flush live tables.
+ subprocess.run(["iptables-restore","--test"],input=candidate,text=True,check=True,timeout=20)
+ backupfd,backup=tempfile.mkstemp(prefix=p.name+".xdr-backup.",dir=p.parent)
+ with os.fdopen(backupfd,"wb") as f:
+  f.write(original);f.flush();os.fsync(f.fileno())
+ fd,tmp=tempfile.mkstemp(prefix=".xdr-fw.",dir=p.parent)
+ try:
+  with os.fdopen(fd,"wb") as f:
+   os.fchmod(f.fileno(),stat.S_IMODE(st.st_mode));os.fchown(f.fileno(),st.st_uid,st.st_gid)
+   f.write(candidate.encode("utf-8"));f.flush();os.fsync(f.fileno())
+  now=p.lstat()
+  if (now.st_dev,now.st_ino,now.st_mtime_ns,now.st_size)!=(st.st_dev,st.st_ino,st.st_mtime_ns,st.st_size) or p.read_bytes()!=original:raise ValueError("saved firewall changed concurrently")
+  os.replace(tmp,p)
+  dirfd=os.open(p.parent,os.O_DIRECTORY);os.fsync(dirfd);os.close(dirfd)
+ finally:
+  if os.path.exists(tmp):os.unlink(tmp)
+ print(f"Removed {count} saved libvirt/QEMU runtime entries. Backup: {backup}")
+ return 0
+try:sys.exit(main())
+except (ValueError,OSError,subprocess.SubprocessError,ET.ParseError) as exc:
+ print("Saved firewall unchanged or requires review: "+str(exc),file=sys.stderr);sys.exit(1)
+DP_SAVED_FW_PY
+}
+
+dp_firewall_boot_validation() {
+  local result
+  if grep -q '^xdr_iptables_rule()' /etc/libvirt/hooks/qemu 2>/dev/null; then
+    installer_validation_item OK DP-NAT-HOOK 'Idempotent QEMU NAT hook installed.'
+  else
+    installer_validation_item WARN DP-NAT-HOOK 'Legacy QEMU NAT hook may duplicate rules.' 'Run STEP 08.'
+  fi
+  if command -v iptables-save >/dev/null && result=$(iptables-save 2>/dev/null); then
+    if awk '/^\*/{table=$0} /^-A / && ($2 ~ /^LIBVIRT_/ || / -j LIBVIRT_/ || / -j DNAT .*192\.168\.122\.[234]:/ || /-d 192\.168\.122\.[234]\/32 -o virbr0 -j ACCEPT$/) {key=table SUBSEP $0;if(seen[key]++)dup=1} END{exit dup?1:0}' <<< "$result"; then
+      installer_validation_item OK DP-NAT-RUNTIME 'No duplicate managed NAT/forwarding rules.'
+    else
+      installer_validation_item WARN DP-NAT-RUNTIME 'Duplicate managed NAT/forwarding rules detected.' 'Run STEP 08 and reboot in a maintenance window.'
+    fi
+  else
+    installer_validation_item INFO DP-NAT-RUNTIME 'Runtime firewall could not be inspected.'
+  fi
+  if result=$(dp_saved_firewall check 2>&1); then
+    installer_validation_item OK DP-NAT-SAVED 'No saved libvirt/QEMU runtime entries.'
+  else
+    installer_validation_item WARN DP-NAT-SAVED 'Saved firewall contains runtime entries or needs review.' 'Run STEP 08; review custom rules before reboot.'
+  fi
+}
+
 dp_boot_recovery_validation() {
+  dp_firewall_boot_validation
   local f routes
   if routes=$(LC_ALL=C ip -4 route show table rt_mgt 2>&1) || [[ "$routes" == *'FIB table does not exist'* ]]; then
     installer_validation_item OK DP-RT-MGT 'Management routing table name is recognized.'
@@ -7499,6 +7652,7 @@ sys.stdout.write(text)
   local _DRY="${DRY_RUN:-0}"
 
   dp_install_oom_helpers || return 1
+  dp_saved_firewall apply || return 1
 
   # 3) Add cron (run check_vm_state every 5 minutes)
   if [[ "${_DRY}" -eq 1 ]]; then
@@ -14313,6 +14467,9 @@ step_13_install_dp_cli() {
         fi
     fi
 
+    # Package autosave can capture live libvirt chains. Keep only persistent policy.
+    dp_saved_firewall apply || return 1
+
     # 1) Download dp_cli from GitHub
     local GITHUB_REPO="https://github.com/isoc-labs/Stellar-appliance-cli"
     local DOWNLOAD_URL="${GITHUB_REPO}/archive/refs/heads/main.zip"
@@ -15829,10 +15986,17 @@ def hook_text(data, before, after):
 
 def config_text(data):
     text = data.decode("utf-8")
+    # Old deployments may omit the default hostname entirely. Never guess a
+    # non-default identity; preflight also verifies the sole role VM and hook.
+    assignments = re.findall(r'(?m)^[ \t]*(?:export[ \t]+)?' + key + r'[ \t]*=', text)
     pattern = re.compile(r'(?m)^' + key + r'=(?:"' + re.escape(old) +
                          r'"|' + re.escape(old) + r')[ \t]*$')
-    require(len(pattern.findall(text)) == 1 and
-            len(re.findall(r'(?m)^' + key + r'=', text)) == 1,
+    if not assignments:
+        require(old == role + "-master",
+                "Missing explicit configured identity for non-default VM")
+        return (text + ("" if not text or text.endswith("\n") else "\n") +
+                key + '="' + new + '"\n').encode("utf-8")
+    require(len(pattern.findall(text)) == 1 and len(assignments) == 1,
             "Configured domain identity does not match the selected VM")
     return pattern.sub(lambda _: key + '="' + new + '"', text).encode("utf-8")
 
