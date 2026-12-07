@@ -32,6 +32,24 @@ for bad in (b'DL_HOSTNAME="wrong"\n',config+config):
     try: ns["config_text"](bad)
     except RuntimeError:pass
     else:raise AssertionError("bad config accepted")
+# Older config files may omit one or both defaults. Preview must remain
+# read-only; transaction's atomic config update materializes only the role.
+for role in ("dl","da"):
+ ns.update(role=role,key=role.upper()+"_HOSTNAME",old=role+"-master",new=role+"-worker10")
+ for original in (b"",b"OTHER=1",b'OTHER="keep"\n'):
+  expect=original+(b"\n" if original and not original.endswith(b"\n") else b"")+f'{role.upper()}_HOSTNAME="{role}-worker10"\n'.encode()
+  assert ns["config_text"](original)==expect
+ ns.update(old=role+"-worker1")
+ try:ns["config_text"](b"OTHER=1\n")
+ except RuntimeError:pass
+ else:raise AssertionError("missing nondefault accepted")
+ ns.update(old=role+"-master")
+ for bad in (f'export {role.upper()}_HOSTNAME="{role}-master"\n'.encode(),f'  {role.upper()}_HOSTNAME="other"\n'.encode()):
+  try:ns["config_text"](bad)
+  except RuntimeError:pass
+  else:raise AssertionError("ambiguous assignment accepted")
+ns.update(role="dl",key="DL_HOSTNAME",old="dl-master",new="dl-worker90")
+print("PASS implicit default migration, both roles and fail-closed nondefault")
 print("PASS config scoped replacement and mismatch rejection")
 renderer=s.split("qemu_hook_content=$(printf '%s\\n' \"$qemu_hook_content\" | python3 -c '\n",1)[1].split("\n' \"$hook_dl_name\" \"$hook_da_name\")",1)[0]
 template=s.split("qemu_hook_content=$(cat <<'EOF'\n",1)[1].split("\nEOF\n)",1)[0]+"\n"

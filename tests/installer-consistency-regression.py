@@ -377,3 +377,63 @@ if dp_ensure_rt_mgt "$t/etc" "$t/usr" "$t/share"; then exit 91; fi
 assert 'ip -4 route show table rt_mgt' in fn(dp,'dp_boot_recovery_validation')
 assert 'installer_validation_item FAIL DP-RT-MGT' in fn(dp,'dp_boot_recovery_validation')
 print('PASS persistent management routing table and boot validation')
+
+# Actual production firewall planner and transaction, tested on temporary files.
+# No iptables, virsh, systemctl or filesystem changes outside the fixture.
+import sys,os
+from unittest.mock import patch
+fw=fn(dp,'dp_saved_firewall')
+code=fw.split("<<'DP_SAVED_FW_PY'\n",1)[1].split("\nDP_SAVED_FW_PY",1)[0]
+defs=code.rsplit("\ntry:sys.exit(main())",1)[0]
+with tempfile.TemporaryDirectory(prefix='dp-saved-fw-') as tmp:
+    p=Path(tmp)/'rules.v4'
+    with patch.object(sys,'argv',['fixture','check',str(p)]):
+        ns={}
+        exec(compile(defs.replace('st.st_uid!=0','st.st_uid!=os.getuid()').replace('os.geteuid()!=0','False'),'fw','exec'),ns)
+    # Preserve policies, user ACLs, ordering, unrelated tables and comments.
+    admin="-A INPUT -s 10.20.7.0/24 -p tcp -m tcp --dport 22 -j ACCEPT\n"
+    custom="-A PREROUTING -i mgt -p tcp -m tcp --dport 12345 -j DNAT --to-destination 192.168.122.2:12345\n"
+    base="*filter\n:INPUT DROP [0:0]\n:FORWARD DROP [0:0]\n:OUTPUT ACCEPT [0:0]\n"+admin+"COMMIT\n*nat\n:PREROUTING ACCEPT [0:0]\n:POSTROUTING ACCEPT [0:0]\n"+custom+"COMMIT\n*mangle\n:POSTROUTING ACCEPT [0:0]\nCOMMIT\n"
+    original=base
+    for table in ('filter','nat','mangle'):
+        lines=[]
+        for chain,parent in ns['chains'][table].items():
+            lines.append(f':{chain} - [0:0]\n')
+            # duplicate jumps, as observed on all four deployed hosts
+            lines.extend([f'-A {parent} -j {chain}\n']*2)
+        for rule in sorted(ns['known'][table]|ns['xdr'].get(table,set())):
+            lines.extend([rule+'\n']*2)
+        a=original.index('COMMIT\n',original.index('*'+table+'\n'))
+        original=original[:a]+''.join(lines)+original[a:]
+    assert ns['plan'](original)==(base,sum(1 for line in original.splitlines() if line not in base.splitlines()))
+    assert ns['plan'](base)==(base,0)
+    for bad in ('-A LIBVIRT_PRT -j DROP','-A PREROUTING -s 10.0.0.0/8 -j LIBVIRT_PRT'):
+        candidate=original.replace('*nat\n','*nat\n'+bad+'\n',1)
+        try:ns['plan'](candidate)
+        except ValueError:pass
+        else:raise AssertionError("custom libvirt rule accepted")
+    p.write_text(original);p.chmod(0o600)
+    assert ns['main']()==3 and p.read_text()==original
+    ns['topology']=lambda:None
+    ns['mode']='preview'
+    assert ns['main']()==0 and p.read_text()==original
+    ns['mode']='apply'
+    old_run=ns['subprocess'].run
+    def test_restore(args,**kw):
+        assert args==['iptables-restore','--test'] and kw['input']==base
+        return subprocess.CompletedProcess(args,0)
+    with patch.object(ns['subprocess'],'run',side_effect=subprocess.CalledProcessError(1,['iptables-restore'])):
+        try:ns['main']()
+        except subprocess.CalledProcessError:pass
+        else:raise AssertionError('failed restore test accepted')
+    assert p.read_text()==original
+    with patch.object(ns['subprocess'],'run',side_effect=test_restore):
+        assert ns['main']()==0
+        assert ns['main']()==0
+    assert p.read_text()==base
+    backups=list(p.parent.glob('rules.v4.xdr-backup.*'))
+    assert len(backups)==1 and backups[0].read_text()==original
+assert 'dp_saved_firewall apply || return 1' in dp.split('step_08_libvirt_hooks() {',1)[1].split('step_09_dp_download() {',1)[0]
+assert 'dp_saved_firewall apply || return 1' in dp.split('step_13_install_dp_cli() {',1)[1].split('# --- STEP 14:',1)[0]
+assert 'dp_firewall_boot_validation' in fn(dp,'dp_boot_recovery_validation')
+print('PASS exact managed runtime firewall migration, custom rule preservation, preview, restore-test refusal, atomic backup and idempotence')

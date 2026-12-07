@@ -104,6 +104,14 @@ All current logic, defaults, UI text, and operational flow are intentional.
   - DA IP: 192.168.122.3
 - This separation must be preserved at all times.
 
+### 5.3 Persistent firewall ownership
+- STEP 08 installs exact-name, idempotent QEMU NAT/forwarding hooks for master and worker names.
+- STEP 08 and STEP 13 remove only recognized default virbr0 libvirt/QEMU runtime rules from the saved IPv4 firewall snapshot; custom rules and ipsets are preserved. The migration backs up the file, checks restore syntax, refuses unknown libvirt chain content or topology, and never reloads the live firewall.
+- Libvirt and QEMU hooks regenerate runtime rules on boot. Do not reload a static snapshot over an active libvirt network. A later external save of the entire live firewall can reintroduce runtime entries; Full Configuration Validation detects this and STEP 08 normalizes the snapshot before maintenance reboot.
+- Bridge and SR-IOV cluster settings are not changed by management NAT migration.
+- Rename preview accepts omitted legacy defaults only for the verified unique role master domain with a matching hook; apply writes the new name atomically. Non-default identities still require explicit matching configuration.
+
+
 ---
 
 ## 6. Deployment Script Resolution Contract
