@@ -7096,7 +7096,12 @@ DP_VF_RULES_PY
 }
 
 dp_boot_recovery_validation() {
-  local f
+  local f routes
+  if routes=$(LC_ALL=C ip -4 route show table rt_mgt 2>&1) || [[ "$routes" == *'FIB table does not exist'* ]]; then
+    installer_validation_item OK DP-RT-MGT 'Management routing table name is recognized.'
+  else
+    installer_validation_item FAIL DP-RT-MGT 'Management routing table name is missing or invalid.' 'Run STEP 08 before reboot.'
+  fi
   if cmp -s /usr/bin/last_known_good_pid <(dp_oom_recorder_content) &&
      cmp -s /usr/bin/check_vm_state <(dp_oom_checker_content) &&
      [[ -x /usr/bin/last_known_good_pid && -x /usr/bin/check_vm_state ]]; then

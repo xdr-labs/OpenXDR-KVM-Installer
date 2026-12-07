@@ -359,3 +359,21 @@ assert 'update-initramfs -u -k all' in fn(dp,'dp_cluster_clean_early_vf_rules')
 assert 'udevadm trigger' not in fn(dp,'dp_cluster_clean_early_vf_rules')
 assert '[[ "${CLUSTER_NIC_TYPE:-BRIDGE}" == SRIOV ]] || return 0' in fn(dp,'dp_cluster_clean_early_vf_rules')
 print('PASS legacy VF rule migration, preflight both files, bridge skip and durable retry')
+
+# Management routing table must exist before libvirt network autostart.
+# Exercise the existing installer helper and its conflict refusal.
+rt=fn(dp,'dp_ensure_rt_mgt')
+bash(rt+r'''
+log() { :; }
+t=$(mktemp -d); trap 'rm -rf -- "$t"' EXIT
+mkdir -p "$t/etc" "$t/usr" "$t/share"
+ip() { case "$*" in *'route show table 100') echo 'Error: ipv4: FIB table does not exist.' >&2; return 2;; *'rule show') :;; *) return 99;; esac; }
+dp_ensure_rt_mgt "$t/etc" "$t/usr" "$t/share"
+[[ "$(cat "$t/etc/rt_tables.d/100-xdr-mgt.conf")" == '100 rt_mgt' ]]
+dp_ensure_rt_mgt "$t/etc" "$t/usr" "$t/share"
+echo '100 other' > "$t/usr/rt_tables"
+if dp_ensure_rt_mgt "$t/etc" "$t/usr" "$t/share"; then exit 91; fi
+''')
+assert 'ip -4 route show table rt_mgt' in fn(dp,'dp_boot_recovery_validation')
+assert 'installer_validation_item FAIL DP-RT-MGT' in fn(dp,'dp_boot_recovery_validation')
+print('PASS persistent management routing table and boot validation')
