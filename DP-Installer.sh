@@ -4707,14 +4707,20 @@ step_03_nic_ifupdown() {
     return 1
   fi
 
+  # Configuration is the sole mode selector. STEP 03 applies the saved
+  # topology to the NIC identities selected in STEP 01, without re-selection.
   local cluster_nic_type="${CLUSTER_NIC_TYPE:-BRIDGE}"
-  [[ "$cluster_nic_type" == BRIDGE || "$cluster_nic_type" == SRIOV ]] || cluster_nic_type=BRIDGE
-  cluster_nic_type=$(whiptail --title 'Cluster Interface Type Configuration' --default-item "$cluster_nic_type" --menu 'Select the cluster NIC mode manually.' 14 80 2 BRIDGE 'Bridge (Linux Bridge)' SRIOV 'SR-IOV (VF passthrough)' 3>&1 1>&2 2>&3) || return 2
-  [[ "$cluster_nic_type" == BRIDGE || "$cluster_nic_type" == SRIOV ]] || return 1
+  if [[ "$cluster_nic_type" != BRIDGE && "$cluster_nic_type" != SRIOV ]]; then
+    whiptail_msgbox 'STEP 03 - Invalid cluster mode' 'Set Cluster Interface Type in Configuration before running STEP 03.' 12 80
+    return 1
+  fi
   if [[ "$cluster_nic_type" == SRIOV ]]; then
     local pf
-    pf=$(dp_cluster_pf_path) || { log '[ERROR] Selected cluster PF is unavailable.'; return 1; }
-    dp_validate_pf_capacity "$pf" "${CLTR0_NUMVFS:-2}" || { log '[ERROR] Selected cluster PF cannot supply two VFs. Select Bridge or another PF.'; return 1; }
+    pf=$(dp_cluster_pf_path) || { log '[ERROR] Selected cluster PF is unavailable. Re-run STEP 01.'; return 1; }
+    dp_validate_pf_capacity "$pf" "${CLTR0_NUMVFS:-2}" || {
+      whiptail_msgbox 'STEP 03 - SR-IOV unavailable' 'Selected cluster PF cannot supply the configured VFs. Check STEP 01 or change Cluster Interface Type in Configuration.' 12 85
+      return 1
+    }
   fi
   if [[ "$DRY_RUN" == 0 ]] && command -v virsh >/dev/null 2>&1; then
     local active_vms
@@ -4918,7 +4924,6 @@ step_03_nic_ifupdown() {
     return 1
   fi
 
-  CLUSTER_NIC_TYPE="$cluster_nic_type"
   MGT_IP_ADDR="$new_ip"; MGT_IP_PREFIX="$new_prefix"; MGT_GW="$new_gw"; MGT_DNS="$new_dns"
   [[ "${DRY_RUN}" -eq 1 ]] || save_config || return 1
   step03_cleanup_previous_mgt_mode "${mgt_mode}" || return 1

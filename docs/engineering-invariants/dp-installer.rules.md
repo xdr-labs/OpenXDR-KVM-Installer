@@ -65,6 +65,7 @@ All current logic, defaults, UI text, and operational flow are intentional.
   - DP_VERSION
   - ACPS credentials and URL
   - NIC selections (MGT_NIC, CLTR0_NIC)
+  - Cluster Interface Type (BRIDGE/SRIOV): selected only in Configuration; STEP 03 applies the saved mode and STEP 01 NIC identities, prompts for management IP/prefix/gateway/DNS, and preserves the reboot flow. An incompatible SR-IOV PF must fail without changing the selected mode.
   - Storage device lists
 - All configuration edits must:
   - Be explicit

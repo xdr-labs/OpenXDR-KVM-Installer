@@ -224,6 +224,87 @@ assert 'dp_cluster_vf_postup' in fn(dp,'step_03_nic_ifupdown')
 assert 'ATTR{device/sriov_numvfs}' not in fn(dp,'step_03_nic_ifupdown')
 print('PASS SR-IOV PF UP sequencing, zero-only creation, existing VF preservation, bridge/DRY_RUN/identity guards and boot command')
 
+# STEP03 must consume Configuration mode and STEP01 identities, never prompt
+# for mode again. Drive its actual DRY_RUN function with isolated sysfs and
+# UI/command stubs; no host configuration writes.
+step03=fn(dp,'step_03_nic_ifupdown')
+assert 'whiptail --' not in step03
+assert 'CLUSTER_NIC_TYPE="$cluster_nic_type"' not in step03
+assert 'dp_cluster_vf_postup' in step03
+with tempfile.TemporaryDirectory(prefix='step03-config-mode-') as temp:
+    t=Path(temp)
+    for nic in ('nic-mgt','nic-cluster','nic-host'):
+        (t/'sys/class/net'/nic).mkdir(parents=True)
+    helpers='\n'.join(fn(dp,n) for n in ('step03_normalize_prefix_input','step03_cidr_to_netmask','step03_netmask_to_prefix','step03_read_ifupdown_field','dp_validate_management_ipv4','dp_cluster_vf_postup'))
+    fixture=r"""
+log() { printf '%s\n' "$*" >> "$t/log"; }
+load_config() { :; }
+save_config() { echo unexpected-save >&2; return 99; }
+save_config_var() { [[ "$1" != CLUSTER_NIC_TYPE ]]; }
+step03_cleanup_previous_mgt_mode() { :; }
+resolve_ifname_by_identity() { case "$1" in 0000:01:00.0) echo nic-mgt;; 0000:02:00.0) echo nic-cluster;; 0000:03:00.0) echo nic-host;; esac; }
+check_unique_identities() { [[ "$1" == 0000:01:00.0 && "$3" == 0000:02:00.0 && "$5" == 0000:03:00.0 ]]; }
+dp_cluster_pf_path() { echo "$t/pf"; }
+dp_validate_pf_capacity() { printf 'capacity:%s\n' "$2" >> "$t/prompts"; [[ "$cap" == yes ]]; }
+whiptail() { echo unexpected-mode-menu >&2; return 99; }
+whiptail_msgbox() { printf 'message:%s\n' "$1" >> "$t/prompts"; }
+whiptail_inputbox() {
+ printf '%s\n' "$1" >> "$t/prompts"
+ case "$1" in
+  'STEP 03 - mgt IP setup') [[ "$cancel" != yes ]] || return 1; echo 10.20.7.98;;
+  'STEP 03 - mgt Prefix') echo /24;;
+  'STEP 03 - gateway') echo 10.20.7.1;;
+  'STEP 03 - DNS') echo '8.8.8.8 8.8.4.4';;
+  *) return 99;;
+ esac
+}
+run_cmd() { [[ "$DRY_RUN" == 1 ]]; }
+dpkg() { return 0; }
+DRY_RUN=1
+MGT_NIC=nic-mgt;CLTR0_NIC=nic-cluster;HOST_NIC=nic-host
+MGT_NIC_PCI=0000:01:00.0;CLTR0_NIC_PCI=0000:02:00.0;HOST_NIC_PCI=0000:03:00.0
+CLTR0_NUMVFS=2
+MGT_REDUNDANCY_MODE=single
+for mode in BRIDGE SRIOV INVALID; do
+  CLUSTER_NIC_TYPE="$mode"; cap=yes; cancel=no
+  : > "$t/prompts"; : > "$t/log"
+  rc=0; step_03_nic_ifupdown || rc=$?
+  [[ "$CLUSTER_NIC_TYPE" == "$mode" ]]
+  if [[ "$mode" == INVALID ]]; then
+    [[ "$rc" == 1 ]]; ! grep -q 'mgt IP setup' "$t/prompts"; continue
+  fi
+  [[ "$rc" == 0 ]]
+  [[ "$(grep '^STEP 03 - ' "$t/prompts" | paste -sd '|')" == 'STEP 03 - mgt IP setup|STEP 03 - mgt Prefix|STEP 03 - gateway|STEP 03 - DNS' ]]
+  grep -q 'address 10.20.7.98' "$t/log"
+  grep -q 'gateway 10.20.7.1' "$t/log"
+  grep -q 'address 192.168.0.100' "$t/log"
+  grep -q 'KERNELS=="0000:02:00.0", NAME:="cltr0"' "$t/log"
+  if [[ "$mode" == SRIOV ]]; then
+    grep -q 'capacity:2' "$t/prompts"
+    grep -q 'post-up .*sriov_numvfs' "$t/log"
+    ! grep -q 'bridge_ports cltr0' "$t/log"
+  else
+    ! grep -q 'capacity:' "$t/prompts"
+    ! grep -q 'post-up .*sriov_numvfs' "$t/log"
+    grep -q 'bridge_ports cltr0' "$t/log"
+  fi
+done
+CLUSTER_NIC_TYPE=SRIOV;cap=no;cancel=no; : > "$t/prompts"; : > "$t/log"
+rc=0; step_03_nic_ifupdown || rc=$?
+[[ "$rc" == 1 && "$CLUSTER_NIC_TYPE" == SRIOV ]]
+! grep -q 'mgt IP setup' "$t/prompts"
+! grep -q 'Will write' "$t/log"
+CLUSTER_NIC_TYPE=BRIDGE;cap=yes;cancel=yes; : > "$t/prompts"; : > "$t/log"
+rc=0; step_03_nic_ifupdown || rc=$?
+[[ "$rc" == 2 && "$CLUSTER_NIC_TYPE" == BRIDGE ]]
+! grep -q 'Will write' "$t/log"
+"""
+    # All read-only sysfs and ifupdown reads are scoped to the fixture.
+    body=step03.replace('/sys/class/net/',str(t)+'/sys/class/net/').replace('/etc/network/',str(t)+'/etc/network/')
+    bash("t="+str(t)+"\n"+helpers+"\n"+body+"\n"+fixture)
+print('PASS STEP03 saved Bridge/SR-IOV modes, STEP01 identities, IP prompt order, rendered config, invalid mode/PF refusal and cancel')
+
+
 # Exercise the actual strict VF topology check, including shared IOMMU groups.
 bash(vf_helpers + r'''
 t=$(mktemp -d); trap 'rm -rf -- "$t"' EXIT
