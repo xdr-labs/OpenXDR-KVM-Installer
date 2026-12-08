@@ -87,11 +87,11 @@ grep -Fq 'default_sensor_vcpus=$(numa_default_vm_vcpus "${node1_cpus}" 4)' "${in
 grep -Fq 'AIO_VCPUS="${_AIO_VCPU_INPUT}"' "${installer}"
 grep -Fq 'sensor_vcpus="${_SENSOR_VCPU_INPUT}"' "${installer}"
 
-assert_eq 'node0 RAM safe cap' "$(numa_node_memory_limit_gib 0)" 108
-assert_eq 'node1 RAM safe cap' "$(numa_node_memory_limit_gib 1)" 108
+assert_eq 'node0 RAM capacity' "$(numa_node_memory_limit_gib 0)" 128
+assert_eq 'node1 RAM capacity' "$(numa_node_memory_limit_gib 1)" 128
 if numa_expand_cpu_list '5-3' >/dev/null 2>&1; then echo 'inverted CPU range accepted' >&2; exit 1; fi
 if numa_validate_guest_request aio 0 49 80; then echo 'too many AIO CPUs accepted' >&2; exit 1; fi
-if numa_validate_guest_request aio 0 48 109; then echo 'oversized AIO memory accepted' >&2; exit 1; fi
+if numa_validate_guest_request aio 0 48 129; then echo 'oversized AIO memory accepted' >&2; exit 1; fi
 
 # A successful but empty ONLINE result must not pin CPUs from sysfs.
 cp "${work}/topology.csv" "${work}/topology.good"

@@ -15,7 +15,8 @@ dp_minio_settings_valid 10.20.7.98 http stellar-backup us-east-1
 for scheme in https ftp ""; do
     if dp_minio_settings_valid 10.20.7.98 "$scheme" stellar-backup us-east-1; then exit 1; fi
 done
-for ip in 0.0.0.0 8.8.8.8 127.0.0.1 192.168.122.256; do
+dp_minio_settings_valid 192.0.2.5 http stellar-backup us-east-1
+for ip in 0.0.0.0 127.0.0.1 169.254.1.1 224.1.1.1 255.255.255.255 192.168.122.256; do
     if dp_minio_settings_valid "$ip" http stellar-backup us-east-1; then exit 1; fi
 done
 for b in 'Abc' 'ab' 'a/b' 'x;touch' 'foo*' 'foo..bar'; do
@@ -29,28 +30,26 @@ assert policy["Statement"]==[
 mock=r'''
 DRY_RUN=1
 ip() { echo '2: mgt inet 10.20.7.98/24'; }
-whiptail_inputbox() { [[ "$1" != *Artifacts* ]] || exit 96; printf '%s\n' "$3"; }
+whiptail_inputbox() { echo "UNEXPECTED FRESH INSTALL INPUT" >&2; exit 96; }
 whiptail() { echo "UNEXPECTED TRANSPORT MENU" >&2; exit 98; }
 whiptail_msgbox() { :; }
-whiptail_yesno() { return 0; }
+whiptail_yesno() { echo "UNEXPECTED FRESH INSTALL CONFIRMATION" >&2; exit 95; }
 dp_minio_install() { echo 'UNEXPECTED INSTALL' >&2; exit 99; }
 log() { :; }
 '''
 bash(helpers+fn("step_14_configure_minio_backup")+mock+"\nstep_14_configure_minio_backup")
 bash(helpers+fn("step_14_configure_minio_backup")+mock+r'''
-whiptail_inputbox() { return 1; }
-rc=0; step_14_configure_minio_backup || rc=$?
-[[ "$rc" == 2 ]]
-''')
-bash(helpers+fn("step_14_configure_minio_backup")+mock+r'''
-whiptail_yesno() { [[ "$1" != "STEP 14 - Confirm fresh MinIO install" ]]; }
-rc=0; step_14_configure_minio_backup || rc=$?
-[[ "$rc" == 2 ]]
-''')
-# Only the normal install confirmation is shown; HTTP is the supported protocol.
-bash(helpers+fn("step_14_configure_minio_backup")+mock+r'''
-whiptail_yesno() { [[ "$1" == "STEP 14 - Confirm fresh MinIO install" ]] || exit 95; }
+ip() { return 1; }
+MGT_IP_ADDR=10.20.7.98
 step_14_configure_minio_backup
+DRY_RUN=0
+rc=0; step_14_configure_minio_backup || rc=$?
+[[ "$rc" == 1 ]]
+''')
+bash(helpers+fn("step_14_configure_minio_backup")+mock+r'''
+ip() { printf '%s\n' '2: mgt inet 10.20.7.98/24' '2: mgt inet 10.20.7.99/24'; }
+rc=0; step_14_configure_minio_backup || rc=$?
+[[ "$rc" == 1 ]]
 ''')
 assert "SUCCESS_COMMAND_SHOWN" in bash(helpers+fn("step_14_configure_minio_backup")+mock+r'''
 DRY_RUN=0
@@ -76,8 +75,10 @@ assert "RequiresMountsFor=/stellar-backup" in s
 assert "ReadWritePaths=/stellar-backup" in s
 assert "--certs-dir /opt/xdr-minio/certs /stellar-backup" in s
 assert "/stellar-backup" in fn("dp_minio_validation")
-assert "Data: /stellar-backup" in fn("step_14_configure_minio_backup")
-assert " stellar-backup)" in fn("step_14_configure_minio_backup")
+assert "bucket=stellar-backup" in fn("step_14_configure_minio_backup")
+assert "region=us-east-1" in fn("step_14_configure_minio_backup")
+assert "whiptail_inputbox" not in fn("step_14_configure_minio_backup")
+assert "whiptail_yesno" not in fn("step_14_configure_minio_backup")
 step14=s[s.index("# --- STEP 14: MinIO S3 backup storage ---"):s.index("\nmenu_config() {",s.index("# --- STEP 14: MinIO S3 backup storage ---"))]
 assert 'scheme=http' in step14
 assert "STEP 14 - Artifacts" not in step14
@@ -173,6 +174,8 @@ dp_minio_rebind 192.168.10.100
 bash(helpers+fn("dp_minio_rebind_menu")+mock+r'''
 dp_minio_existing_settings() { echo '10.20.7.98|http|stellar-backup|us-east-1'; }
 dp_minio_rebind() { exit 98; }
+whiptail_inputbox() { [[ "$1" == 'STEP 14 - Change MinIO IP' ]] || exit 96; echo 10.20.7.99; }
+whiptail_yesno() { [[ "$1" == 'STEP 14 - Confirm IP change' ]]; }
 dp_minio_rebind_menu
 whiptail_yesno() { return 1; }
 rc=0; dp_minio_rebind_menu || rc=$?

@@ -67,19 +67,19 @@ STEP_IDS=(
 
 # STEP Name (description displayed in UI)
 STEP_NAMES=(
-  "Select hardware and network interfaces"
-  "Install the host kernel"
-  "Configure host networking"
-  "Install KVM and libvirt"
-  "Configure kernel tuning"
-  "Install libvirt hooks and configure time synchronization"
-  "Configure AIO storage"
-  "Prepare AIO deployment images"
-  "Deploy the AIO VM"
-  "Prepare Sensor storage and deployment images"
-  "Deploy the Sensor VM"
-  "Configure SPAN interfaces and CPU affinity"
-  "Install the Appliance CLI"
+  "01. Hardware / NIC / SPAN NIC Selection"
+  "02. HWE Kernel Installation"
+  "03. NIC Name/ifupdown Switch and Network Configuration"
+  "04. KVM / Libvirt Installation and Basic Configuration"
+  "05. Kernel Parameters / KSM / Swap Tuning"
+  "06. libvirt Hooks Installation + NTPsec"
+  "07. LVM Storage Configuration (AIO)"
+  "08. AIO Download"
+  "09. AIO VM Deployment"
+  "10. Sensor LV Creation + Image/Script Download"
+  "11. Sensor VM Deployment"
+  "12. PCI Passthrough / CPU Affinity"
+  "13. Install DP Appliance CLI package"
 )
 
 NUM_STEPS=${#STEP_IDS[@]}
@@ -215,8 +215,20 @@ run_cmd() {
 }
 
 run_cmd_linkscan() {
-  # A stored STEP01_LINK_SCAN_REAL=1 never overrides simulation mode.
-  run_cmd "$@"
+  local cmd="$*"
+  if [[ "${DRY_RUN:-1}" == 1 && "${STEP01_LINK_SCAN_REAL:-1}" == 1 ]]; then
+    # Preserve STEP01's original temporary physical link-scan exception.
+    # No other command may bypass simulation through this helper.
+    if [[ "$cmd" =~ ^sudo\ ip\ link\ set\ [A-Za-z0-9_.:-]+\ (up|down)$ ]]; then
+      local DRY_RUN=0
+      log "[RUN-LINKSCAN] $cmd"
+      run_cmd "$cmd"
+      return $?
+    fi
+    log '[ERROR] Invalid STEP01 link-scan command.'
+    return 1
+  fi
+  run_cmd "$cmd"
 }
 
 # Pure preflight: never remove a VG that spans an unselected PV or the root VG.
@@ -281,11 +293,10 @@ installer_host_budget() {
   cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null) || return 1
   mem_gib=$(awk '/^MemTotal:/ {print int($2 / 1048576); exit}' /proc/meminfo) || return 1
   [[ "${cpus}" =~ ^[1-9][0-9]{0,5}$ && "${mem_gib}" =~ ^[1-9][0-9]{0,5}$ ]] || return 1
+  # Original AIO/Sensor resource policy; validate capacity without inventing
+  # a new reserve or altering the original rounding.
   keep_cpus=4
-  (( cpus < 8 )) && keep_cpus=2
-  (( cpus < 4 )) && keep_cpus=1
-  keep_mem_gib=$(((mem_gib * 12 + 99) / 100))
-  (( keep_mem_gib < 4 )) && keep_mem_gib=4
+  keep_mem_gib=$((mem_gib * 12 / 100))
   printf '%s %s %s %s\n' "${cpus}" "${mem_gib}" "${keep_cpus}" "${keep_mem_gib}"
 }
 
@@ -1026,11 +1037,20 @@ menu_full_validation() {
     rm -f -- "${report_file}" "${summary_file}"
     return 1
   fi
-  show_textbox 'Full Configuration Validation' "${summary_file}"
-  if whiptail_yesno 'Full Configuration Validation - Details' 'View the full read-only validation report?'; then
-    show_textbox 'Full Configuration Validation - Details' "${report_file}"
+  show_textbox 'Full Configuration Validation Summary' "${summary_file}" || true
+  if whiptail_yesno 'View Detailed Log' "$(center_message 'Do you want to view the detailed validation log?\n\nThis will show all command outputs and detailed information.')"; then
+    # The original pager alters errexit internally. Isolate it so the menu
+    # can return without changing its caller's shell options.
+    if [[ "$profile" == dp ]]; then
+      (show_paged 'Full Configuration Validation Results (Detailed Log)' "${report_file}") || true
+    else
+      (show_paged 'Full Configuration Validation Results (Detailed Log)' "${report_file}" no-clear) || true
+    fi
   fi
   rm -f -- "${report_file}" "${summary_file}"
+  if [[ "$profile" == dp ]]; then
+    whiptail_msgbox 'Validation Completed' 'Full configuration validation has completed.\n\nYou are now returning to the main menu.\n\n(This is not a script exit.)' 14 75 || true
+  fi
   return 0
 }
 # END GENERATED INSTALLER VALIDATION
@@ -1325,8 +1345,8 @@ numa_take_cpus() {
   printf '%s\n' "${result}"
 }
 
-# Permit up to 85% of a single node's RAM for its guest, reserving at least
-# 15% for the host, hypervisor and NUMA-local kernel allocations.
+# Validate the actual NUMA node's memory capacity. The original 12%
+# host-wide reserve is checked separately; no extra node percentage policy.
 numa_node_memory_limit_gib() {
   local node="${1:-}" total_kib="" limit=""
   [[ "${node}" =~ ^[0-9]+$ ]] || return 1
@@ -1334,7 +1354,7 @@ numa_node_memory_limit_gib() {
   [[ -r "${node_meminfo}" ]] || return 1
   total_kib=$(awk -v node="${node}" '$1=="Node" && $2==node && $3=="MemTotal:" && $4 ~ /^[0-9]+$/ {print $4; exit}' "${node_meminfo}")
   [[ "${total_kib}" =~ ^[0-9]+$ ]] || return 1
-  limit=$(( total_kib * 85 / 100 / 1048576 ))
+  limit=$(( total_kib / 1048576 ))
   (( limit >= 2 )) || return 1
   printf '%s\n' "${limit}"
 }
@@ -1360,7 +1380,7 @@ numa_validate_guest_request() {
     return 1
   }
   if (( memory_gib > memory_limit )); then
-    log "[NUMA] ${vm}: requested ${memory_gib}GiB exceeds NUMA${node} safe limit ${memory_limit}GiB (85% of local RAM)."
+    log "[NUMA] ${vm}: requested ${memory_gib}GiB exceeds NUMA${node} safe limit ${memory_limit}GiB (detected local RAM)."
     return 1
   fi
   return 0
@@ -7932,7 +7952,7 @@ step_09_aio_deploy() {
       }
     else
       # NUMA detection failed: Use half of total CPUs as fallback
-      default_aio_vcpus=$(((total_cpus - host_reserve_cpus) / 2))
+      default_aio_vcpus=$((total_cpus / 2))
       [[ ${default_aio_vcpus} -lt 2 ]] && default_aio_vcpus=2
     fi
     
@@ -7948,7 +7968,7 @@ step_09_aio_deploy() {
     # 1) Memory
     # Always use calculated default value for input box (not saved value)
     local _AIO_MEM_INPUT
-    _AIO_MEM_INPUT="$(whiptail_inputbox "STEP 09 - AIO memory" "Enter memory (GB) for AIO VM.\n\nTotal memory: ${total_mem_gb}GB\nHost reserve (12%, minimum 4 GiB): ${host_reserve_gb}GB\nAvailable: ${available_mem_gb}GB\nDefault value: ${default_aio_mem_gb}GB (70% baseline, capped by NUMA0 when applicable)\nNUMA0 safe limit: ${numa0_mem_limit_gb:-N/A}GB\nExample: Enter ${default_aio_mem_gb}" "${default_aio_mem_gb}" 14 80)"
+    _AIO_MEM_INPUT="$(whiptail_inputbox "STEP 09 - AIO memory" "Enter memory (GB) for AIO VM.\n\nTotal memory: ${total_mem_gb}GB\nHost reserve (12%): ${host_reserve_gb}GB\nAvailable: ${available_mem_gb}GB\nDefault value: ${default_aio_mem_gb}GB (70% baseline, capped by NUMA0 when applicable)\nNUMA0 safe limit: ${numa0_mem_limit_gb:-N/A}GB\nExample: Enter ${default_aio_mem_gb}" "${default_aio_mem_gb}" 14 80)"
 
     if [ $? -eq 0 ] && [ -n "${_AIO_MEM_INPUT}" ]; then
         if [[ "${_AIO_MEM_INPUT}" =~ ^[0-9]+$ ]] && [ "${_AIO_MEM_INPUT}" -gt 0 ]; then
@@ -9073,7 +9093,7 @@ step_11_sensor_deploy() {
     }
   else
     # NUMA detection failed: Total CPUs minus 4 as fallback
-    default_sensor_vcpus=$((total_cpus - host_reserve_cpus - ${AIO_VCPUS:-$(((total_cpus - host_reserve_cpus) / 2))}))
+    default_sensor_vcpus=$((total_cpus - host_reserve_cpus - ${AIO_VCPUS:-$((total_cpus / 2))}))
     [[ ${default_sensor_vcpus} -lt 2 ]] && default_sensor_vcpus=2
   fi
   
@@ -9114,7 +9134,7 @@ step_11_sensor_deploy() {
   local sensor_mem_gb="${default_sensor_mem_gb}"
   local _SENSOR_MEM_INPUT
   local mem_input_rc
-  _SENSOR_MEM_INPUT="$(whiptail_inputbox "STEP 11 - Sensor (MDS) memory" "Enter memory (GB) for Sensor VM (mds).\n\nTotal memory: ${total_mem_gb}GB\nHost reserve (12%, minimum 4 GiB): ${host_reserve_gb}GB\nAvailable: ${available_mem_gb}GB\nDefault value: ${default_sensor_mem_gb}GB (30% baseline, capped by NUMA1 when applicable)\nNUMA1 safe limit: ${numa1_mem_limit_gb:-N/A}GB\nExample: Enter ${default_sensor_mem_gb}" "${default_sensor_mem_gb}" 14 80)"
+  _SENSOR_MEM_INPUT="$(whiptail_inputbox "STEP 11 - Sensor (MDS) memory" "Enter memory (GB) for Sensor VM (mds).\n\nTotal memory: ${total_mem_gb}GB\nHost reserve (12%): ${host_reserve_gb}GB\nAvailable: ${available_mem_gb}GB\nDefault value: ${default_sensor_mem_gb}GB (30% baseline, capped by NUMA1 when applicable)\nNUMA1 safe limit: ${numa1_mem_limit_gb:-N/A}GB\nExample: Enter ${default_sensor_mem_gb}" "${default_sensor_mem_gb}" 14 80)"
   mem_input_rc=$?
 
   if [ ${mem_input_rc} -ne 0 ]; then
@@ -11439,13 +11459,13 @@ main_menu() {
     choice=$(whiptail --title "XDR AIO & Sensor Installer Main Menu" \
                       --menu "${centered_msg}" \
                       "${menu_height}" "${menu_width}" "${menu_list_height}" \
-                      "1" "Continue installation" \
-                      "2" "Run a selected step" \
-                      "3" "Configure installer settings" \
-                      "4" "Full configuration validation (read-only)" \
-                      "5" "View the installation guide" \
-                      "6" "View the installation log" \
-                      "7" "Exit the installer" \
+                      "1" "Auto execute all steps (continue from next step based on current state)" \
+                      "2" "Select and run specific step only" \
+                      "3" "Configuration (DRY_RUN, etc.)" \
+                      "4" "Full configuration validation" \
+                      "5" "Script usage guide" \
+                      "6" "View log" \
+                      "7" "Exit" \
                       3>&1 1>&2 2>&3) || {
       # ESC or Cancel pressed - exit code is non-zero
       # Continue loop instead of exiting
@@ -11477,11 +11497,11 @@ main_menu() {
         if [[ -f "${LOG_FILE}" ]]; then
           show_textbox "XDR AIO & Sensor Installer Log" "${LOG_FILE}"
         else
-          whiptail_msgbox "Installation log" "No installation log is available yet." 8 60
+          whiptail_msgbox "Log Not Found" "Log file does not exist yet." 8 60
         fi
         ;;
       7)
-        if whiptail_yesno "Exit installer" "Do you want to exit XDR AIO & Sensor Installer?" 8 60; then
+        if whiptail_yesno "Exit Confirmation" "Do you want to exit XDR AIO & Sensor Installer?" 8 60; then
           log "XDR AIO & Sensor Installer exit"
           exit 0
         fi

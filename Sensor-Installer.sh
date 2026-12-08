@@ -64,16 +64,16 @@ STEP_IDS=(
 
 # STEP Names (descriptions displayed in UI)
 STEP_NAMES=(
-  "Select hardware and network interfaces"
-  "Install the host kernel"
-  "Configure host networking"
-  "Install KVM and libvirt"
-  "Configure kernel tuning"
-  "Install libvirt hooks and configure time synchronization"
-  "Prepare Sensor storage and deployment images"
-  "Deploy the Sensor VM"
-  "Configure SPAN interfaces and CPU affinity"
-  "Install the Appliance CLI"
+  "Hardware / NIC / CPU / Memory / SPAN NIC Selection"
+  "HWE Kernel Installation"
+  "NIC Name/ifupdown Switch and Network Configuration"
+  "KVM / Libvirt Installation and Basic Configuration"
+  "Kernel Parameters / KSM / Swap Tuning"
+  "libvirt hooks Installation + NTPsec"
+  "Sensor LV Creation + Image/Script Download"
+  "Sensor VM Deployment"
+  "Sensor VM Network & SPAN Interface Configuration"
+  "Install DP Appliance CLI package"
 )
 
 NUM_STEPS=${#STEP_IDS[@]}
@@ -209,8 +209,20 @@ run_cmd() {
 }
 
 run_cmd_linkscan() {
-  # A stored STEP01_LINK_SCAN_REAL=1 never overrides simulation mode.
-  run_cmd "$@"
+  local cmd="$*"
+  if [[ "${DRY_RUN:-1}" == 1 && "${STEP01_LINK_SCAN_REAL:-1}" == 1 ]]; then
+    # Preserve STEP01's original temporary physical link-scan exception.
+    # No other command may bypass simulation through this helper.
+    if [[ "$cmd" =~ ^sudo\ ip\ link\ set\ [A-Za-z0-9_.:-]+\ (up|down)$ ]]; then
+      local DRY_RUN=0
+      log "[RUN-LINKSCAN] $cmd"
+      run_cmd "$cmd"
+      return $?
+    fi
+    log '[ERROR] Invalid STEP01 link-scan command.'
+    return 1
+  fi
+  run_cmd "$cmd"
 }
 
 # Pure preflight: never remove a VG that spans an unselected PV or the root VG.
@@ -275,11 +287,10 @@ installer_host_budget() {
   cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null) || return 1
   mem_gib=$(awk '/^MemTotal:/ {print int($2 / 1048576); exit}' /proc/meminfo) || return 1
   [[ "${cpus}" =~ ^[1-9][0-9]{0,5}$ && "${mem_gib}" =~ ^[1-9][0-9]{0,5}$ ]] || return 1
+  # Original AIO/Sensor resource policy; validate capacity without inventing
+  # a new reserve or altering the original rounding.
   keep_cpus=4
-  (( cpus < 8 )) && keep_cpus=2
-  (( cpus < 4 )) && keep_cpus=1
-  keep_mem_gib=$(((mem_gib * 12 + 99) / 100))
-  (( keep_mem_gib < 4 )) && keep_mem_gib=4
+  keep_mem_gib=$((mem_gib * 12 / 100))
   printf '%s %s %s %s\n' "${cpus}" "${mem_gib}" "${keep_cpus}" "${keep_mem_gib}"
 }
 
@@ -1020,11 +1031,20 @@ menu_full_validation() {
     rm -f -- "${report_file}" "${summary_file}"
     return 1
   fi
-  show_textbox 'Full Configuration Validation' "${summary_file}"
-  if whiptail_yesno 'Full Configuration Validation - Details' 'View the full read-only validation report?'; then
-    show_textbox 'Full Configuration Validation - Details' "${report_file}"
+  show_textbox 'Full Configuration Validation Summary' "${summary_file}" || true
+  if whiptail_yesno 'View Detailed Log' "$(center_message 'Do you want to view the detailed validation log?\n\nThis will show all command outputs and detailed information.')"; then
+    # The original pager alters errexit internally. Isolate it so the menu
+    # can return without changing its caller's shell options.
+    if [[ "$profile" == dp ]]; then
+      (show_paged 'Full Configuration Validation Results (Detailed Log)' "${report_file}") || true
+    else
+      (show_paged 'Full Configuration Validation Results (Detailed Log)' "${report_file}" no-clear) || true
+    fi
   fi
   rm -f -- "${report_file}" "${summary_file}"
+  if [[ "$profile" == dp ]]; then
+    whiptail_msgbox 'Validation Completed' 'Full configuration validation has completed.\n\nYou are now returning to the main menu.\n\n(This is not a script exit.)' 14 75 || true
+  fi
   return 0
 }
 # END GENERATED INSTALLER VALIDATION
@@ -6087,10 +6107,16 @@ step_07_sensor_download() {
   local SENSOR_IMAGE_DIR="${SENSOR_INSTALL_DIR}/images"
   local SENSOR_VM_DIR="${SENSOR_IMAGE_DIR}/${SENSOR_VM}"
 
-  # STEP 07 prepares LV and downloads images without deleting an existing VM.
-  # STEP 08 owns VM redeployment and its exact-name destructive confirmation.
+  # Preserve the original STEP07 cleanup responsibility and confirmation.
+  # Defer its destructive commands until successful preparation is verified.
+  local confirmed_uuid=''
   if virsh dominfo "${SENSOR_VM}" >/dev/null 2>&1; then
-    log "[STEP 07] Existing Sensor VM preserved while preparing storage and images."
+    if ! confirm_destroy_vm "${SENSOR_VM}" "STEP 07 - Sensor Image/LV Preparation"; then
+      log "[STEP 07] Existing ${SENSOR_VM} VM was kept; destructive preparation canceled."
+      return 2
+    fi
+    confirmed_uuid=$(virsh domuuid "${SENSOR_VM}") || return 1
+    [[ -n "$confirmed_uuid" ]] || return 1
   fi
 
   # User Configuration  (OpenXDR Method: ubuntu-vg use)
@@ -6528,6 +6554,68 @@ step_07_sensor_download() {
     fi
   fi
 
+  if [[ "${DRY_RUN}" == 0 ]]; then
+    [[ "$final_lv/$final_mount/$final_image" == OK/OK/OK ]] || return 1
+  fi
+  if [[ -n "$confirmed_uuid" ]]; then
+    if [[ "${DRY_RUN}" == 1 ]]; then
+      log "[DRY-RUN] Would remove confirmed Sensor VM ${SENSOR_VM} during STEP 07."
+    else
+      [[ "$(virsh domuuid "$SENSOR_VM")" == "$confirmed_uuid" ]] || { log '[ERROR] Sensor VM identity changed after confirmation.'; return 1; }
+      installer_same_device "$(findmnt -n -o SOURCE -M "$mount_point")" "/dev/$lv_path" || return 1
+      # Limit storage deletion to this VM's original installer directory.
+      # Validate both live and inactive XML, and reject shared file references.
+      python3 - "$SENSOR_VM" "$SENSOR_VM_DIR" <<'SENSOR_CLEANUP_CHECK'
+import pathlib, subprocess, sys, xml.etree.ElementTree as E
+name, directory=sys.argv[1:]
+root=pathlib.Path(directory)
+def vir(*args): return subprocess.check_output(['virsh',*args],text=True)
+def docs(vm):
+    yield E.fromstring(vir('dumpxml',vm,'--inactive'))
+    if vir('domstate',vm).strip() != 'shut off':
+        yield E.fromstring(vir('dumpxml',vm))
+try:
+    if root.resolve(strict=True)!=root or not root.is_dir() or root.is_mount():
+        raise ValueError('unexpected Sensor VM disk directory')
+    for xml in docs(name):
+        for disk in xml.findall('devices/disk'):
+            src=disk.find('source')
+            if src is None or disk.get('device')!='disk': continue
+            if disk.get('type')!='file' or not src.get('file'):
+                raise ValueError('non-file Sensor disk source')
+            path=pathlib.Path(src.get('file'))
+            if path.resolve()!=path or root not in path.parents:
+                raise ValueError('Sensor disk outside expected directory')
+            if disk.findall('.//backingStore/source'):
+                raise ValueError('shared backing chain')
+    for other in vir('list','--all','--name').splitlines():
+        if not other or other==name: continue
+        for xml in docs(other):
+            for source in xml.findall('.//source'):
+                for key in ('file','dev','dir','path'):
+                    raw=source.get(key)
+                    if raw:
+                        path=pathlib.Path(raw).resolve()
+                        if path==root or root in path.parents:
+                            raise ValueError('another VM uses Sensor directory')
+    if any(p.is_symlink() or p.is_mount() for p in root.rglob('*')):
+        raise ValueError('linked or mounted Sensor artifact')
+except (OSError, ValueError, subprocess.SubprocessError, E.ParseError) as exc:
+    print('STEP 07 cleanup rejected: '+str(exc),file=sys.stderr)
+    sys.exit(1)
+SENSOR_CLEANUP_CHECK
+      [[ $? == 0 ]] || return 1
+      if [[ "$(LC_ALL=C virsh domstate "$SENSOR_VM")" != 'shut off' ]]; then
+        run_cmd "virsh destroy ${SENSOR_VM}" || return 1
+      fi
+      run_cmd "virsh undefine ${SENSOR_VM} --nvram || virsh undefine ${SENSOR_VM}" || return 1
+      local remaining
+      remaining=$(virsh list --all --name) || return 1
+      ! grep -Fxq "$SENSOR_VM" <<< "$remaining" || return 1
+      if [[ -d "$SENSOR_VM_DIR" ]]; then run_cmd "sudo rm -rf ${SENSOR_VM_DIR}" || return 1; fi
+      log "[STEP 07] Confirmed Sensor VM removed after successful image/LV preparation."
+    fi
+  fi
   {
     echo "STEP 07 Execution Summary"
     echo "═══════════════════════════════════════════════════════════"
@@ -6653,7 +6741,7 @@ step_08_sensor_deploy() {
   local sensor_mem_gb="${default_sensor_mem_gb}"
   local _SENSOR_MEM_INPUT
   local mem_input_rc
-  _SENSOR_MEM_INPUT="$(whiptail_inputbox "STEP 08 - Sensor VM memory" "Enter memory (GB) for Sensor VM.\n\nTotal memory: ${total_mem_gb}GB\nHost reserve (12%, minimum 4 GiB): ${host_reserve_gb}GB\nAvailable: ${available_mem_gb}GB\nDefault value: ${default_sensor_mem_gb}GB\nExample: Enter 32" "${default_sensor_mem_gb}" 14 80)"
+  _SENSOR_MEM_INPUT="$(whiptail_inputbox "STEP 08 - Sensor VM memory" "Enter memory (GB) for Sensor VM.\n\nTotal memory: ${total_mem_gb}GB\nHost reserve (12%): ${host_reserve_gb}GB\nAvailable: ${available_mem_gb}GB\nDefault value: ${default_sensor_mem_gb}GB\nExample: Enter 32" "${default_sensor_mem_gb}" 14 80)"
   mem_input_rc=$?
 
   if [ ${mem_input_rc} -ne 0 ]; then
@@ -9873,13 +9961,13 @@ main_menu() {
     choice=$(whiptail --title "XDR Sensor Installer Main Menu" \
                       --menu "${centered_msg}" \
                       "${menu_height}" "${menu_width}" "${menu_list_height}" \
-                      "1" "Continue installation" \
-                      "2" "Run a selected step" \
-                      "3" "Configure installer settings" \
-                      "4" "Full configuration validation (read-only)" \
-                      "5" "View the installation guide" \
-                      "6" "View the installation log" \
-                      "7" "Exit the installer" \
+                      "1" "Auto execute all steps (continue from next step based on current state)" \
+                      "2" "Select and run specific step only" \
+                      "3" "Configuration (DRY_RUN, etc.)" \
+                      "4" "Full configuration validation" \
+                      "5" "Script usage guide" \
+                      "6" "View log" \
+                      "7" "Exit" \
                       3>&1 1>&2 2>&3) || {
       # ESC or Cancel pressed - exit code is non-zero
       # Continue loop instead of exiting
@@ -9911,11 +9999,11 @@ main_menu() {
         if [[ -f "${LOG_FILE}" ]]; then
           show_textbox "XDR Installer Log" "${LOG_FILE}"
         else
-          whiptail_msgbox "Installation log" "No installation log is available yet."
+          whiptail_msgbox "Log Not Found" "Log file does not exist yet."
         fi
         ;;
       7)
-        if whiptail_yesno "Exit installer" "Do you want to exit XDR Installer?"; then
+        if whiptail_yesno "Exit Confirmation" "Do you want to exit XDR Installer?"; then
           log "XDR Installer exit"
           exit 0
         fi

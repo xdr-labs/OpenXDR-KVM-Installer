@@ -56,7 +56,7 @@ assert "selected disk belongs to OS ancestry/VG" in storage
 assert "vg_dl spans an unselected PV" in storage
 assert "mounted data device" in storage
 assert "unrelated VG" in storage
-assert "unrelated VM exists" in storage
+assert "unrelated VM uses reset storage" in storage
 assert fn(dp,"step_07_lvm_storage").count("dp_storage_preflight ") == 2
 print("PASS DP storage: NVMe naming, disk identity and LVM fail-closed")
 
@@ -70,7 +70,11 @@ assert aio.index("This operation is IRREVERSIBLE.") < aio.index("If an existing 
 print("PASS AIO: retains current NUMA policy, safe PV removal and VM cleanup ordering")
 
 assert "-o vg_free" in sensor
-assert "STEP 07] Existing Sensor VM preserved" in sensor
+assert 'confirm_destroy_vm "${SENSOR_VM}" "STEP 07 - Sensor Image/LV Preparation"' in sensor
+sensor07=fn(sensor,'step_07_sensor_download')
+assert sensor07.index('installer_download_validated') < sensor07.index('virsh undefine ${SENSOR_VM} --nvram')
+assert 'Sensor VM identity changed after confirmation' in sensor07
+assert 'another VM uses Sensor directory' in sensor07
 assert "installer_download_validated()" in sensor
 assert "installer_same_device()" in sensor
 assert "validate_sensor_qcow2_candidate" in sensor
@@ -112,10 +116,15 @@ DRY_RUN=1
 STEP01_LINK_SCAN_REAL=1
 log() { :; }
 modified=0
-mark_modified() { modified=1; }
+sudo() { [[ "$*" == "ip link set fixture-nic up" ]] && printf 'called\n'; }
 ''' + fn(source,'run_cmd') + fn(source,'run_cmd_linkscan') + r'''
-run_cmd_linkscan mark_modified
-[[ "$modified" == 0 ]]
+run_cmd_linkscan "sudo ip link set fixture-nic up"
+grep -qx called "$LOG_FILE"
+! run_cmd_linkscan 'touch /tmp/forbidden'
+: > "$LOG_FILE"
+STEP01_LINK_SCAN_REAL=0
+run_cmd_linkscan "sudo ip link set fixture-nic up"
+! grep -qx called "$LOG_FILE"
 DRY_RUN=0
 if run_cmd 'false'; then exit 77; fi
 ''')
@@ -239,7 +248,7 @@ with tempfile.TemporaryDirectory(prefix='step03-config-mode-') as temp:
     fixture=r"""
 log() { printf '%s\n' "$*" >> "$t/log"; }
 load_config() { :; }
-save_config() { echo unexpected-save >&2; return 99; }
+save_config() { printf '%s|%s|%s|%s|%s\n' "$CLUSTER_NIC_TYPE" "$MGT_IP_ADDR" "$MGT_IP_PREFIX" "$MGT_GW" "$MGT_DNS" > "$t/config-saved"; }
 save_config_var() { [[ "$1" != CLUSTER_NIC_TYPE ]]; }
 step03_cleanup_previous_mgt_mode() { :; }
 resolve_ifname_by_identity() { case "$1" in 0000:01:00.0) echo nic-mgt;; 0000:02:00.0) echo nic-cluster;; 0000:03:00.0) echo nic-host;; esac; }
@@ -274,6 +283,7 @@ for mode in BRIDGE SRIOV INVALID; do
     [[ "$rc" == 1 ]]; ! grep -q 'mgt IP setup' "$t/prompts"; continue
   fi
   [[ "$rc" == 0 ]]
+  [[ "$(cat "$t/config-saved")" == "$mode|10.20.7.98|24|10.20.7.1|8.8.8.8 8.8.4.4" ]]
   [[ "$(grep '^STEP 03 - ' "$t/prompts" | paste -sd '|')" == 'STEP 03 - mgt IP setup|STEP 03 - mgt Prefix|STEP 03 - gateway|STEP 03 - DNS' ]]
   grep -q 'address 10.20.7.98' "$t/log"
   grep -q 'gateway 10.20.7.1' "$t/log"
@@ -526,3 +536,243 @@ assert 'dp_saved_firewall apply || return 1' in dp.split('step_08_libvirt_hooks(
 assert 'dp_saved_firewall apply || return 1' in dp.split('step_13_install_dp_cli() {',1)[1].split('# --- STEP 14:',1)[0]
 assert 'dp_firewall_boot_validation' in fn(dp,'dp_boot_recovery_validation')
 print('PASS exact managed runtime firewall migration, custom rule preservation, preview, restore-test refusal, atomic backup and idempotence')
+
+# Owner contract: no automatic OS VG expansion. Existing target LV capacity
+# is reclaimed only for the explicitly requested reset.
+body=fn(dp,'step_07_lvm_storage')
+assert 'dp_os_vg_expand' not in dp
+assert 'automatic expansion is not performed' in fn(dp,'dp_storage_preflight')
+assert '1090*1024**3' in fn(dp,'dp_storage_preflight')
+assert body.index('dp_storage_preflight ') < body.index('cleanup_dl_da_vm_and_images ')
+assert body.index('free_bytes >= 1090*1024**3') < body.index('lvcreate --yes --wipesignatures y -L 545G')
+assert 'RESET DL DA DATA' not in body
+print('PASS STEP07 capacity preflight, no automatic OS VG expansion and final size check')
+
+# A stored override is not a recommendation to silently rewrite it.
+bash(fn(dp,'dp_apply_resource_defaults')+next(line for line in dp.splitlines() if line.startswith('dp_plan_value() {'))+'\n'+r'''
+dp_resource_recommendations(){ printf '%s\n' DL_VCPUS=42 DA_VCPUS=46 TOTAL_MEMORY_GB=503 INSTALLED_MEMORY_GB=512 DA_MEMORY_GB=220; }
+dp_memory_plan(){ printf '%s\n' DL_MEMORY_GB=220; }
+DL_VCPUS=50 DA_VCPUS=49 DL_MEMORY_GB=166 DA_MEMORY_GB=178
+dp_apply_resource_defaults
+[[ "$DL_VCPUS/$DA_VCPUS/$DL_MEMORY_GB/$DA_MEMORY_GB" == 50/49/166/178 ]]
+unset DL_VCPUS DA_VCPUS DL_MEMORY_GB DA_MEMORY_GB
+dp_apply_resource_defaults
+[[ "$DL_VCPUS/$DA_VCPUS/$DL_MEMORY_GB/$DA_MEMORY_GB" == 42/46/220/220 ]]
+''')
+print('PASS saved resource overrides preserved, new defaults unchanged')
+
+# Both NIC families use the selected mode; no new mode selection or forced
+# VF creation on Bridge. Run STEP06's real driver section with a fake PF.
+driver_section=fn(dp,'step_06_ntpsec').split('  # 0) Summarize current time / NTP state',1)[0]+'\n  return 0\n}\n'
+with tempfile.TemporaryDirectory(prefix='nic-mode-') as tmp:
+    t=Path(tmp)
+    (t/'pf').mkdir()
+    for name in ('i40e','ice','bnxt_en'):
+        (t/name).mkdir()
+    driver_section=driver_section.replace('/tmp/xdr_step06_info.txt',str(t/'info'))
+    bash('t='+str(t)+'\n'+driver_section+r'''
+load_config(){ :; }
+log(){ printf '%s\n' "$*" >> "$t/log"; }
+dp_cluster_pf_path(){ echo "$t/pf"; }
+dp_validate_pf_capacity(){ echo vf-check >> "$t/log"; }
+modprobe(){ [[ "$*" == '-n vfio-pci' ]]; }
+modinfo(){ return 0; }
+lsmod(){ :; }
+run_cmd(){ echo "$*" >> "$t/log"; [[ "$*" == *modprobe* ]]; }
+DRY_RUN=1
+for driver in i40e ice bnxt_en; do
+  ln -sfn "$t/$driver" "$t/pf/driver"
+  for mode in BRIDGE SRIOV; do
+    : > "$t/log"
+    CLUSTER_NIC_TYPE="$mode"
+    step_06_ntpsec
+    [[ "$CLUSTER_NIC_TYPE" == "$mode" ]]
+    if [[ "$mode" == BRIDGE ]]; then
+      ! grep -q vf-check "$t/log"
+      ! grep -q 'Would build and install' "$t/log"
+    else
+      grep -q vf-check "$t/log"
+      if [[ "$driver" == bnxt_en ]]; then
+        ! grep -q 'Would build and install' "$t/log"
+      else
+        grep -q 'Would build and install' "$t/log"
+      fi
+    fi
+  done
+done
+''')
+print('PASS Intel i40e/ice and Broadcom bnxt_en, both Bridge/SRIOV STEP06 paths')
+
+# Simulation must mark success, without executing a reboot. Skips must be
+# distinct from cancellation.
+run=fn(dp,'run_step')
+assert 'STEP SIMULATED' not in run
+assert 'RUN_STEP_STATUS="SKIPPED"' in run
+assert 'RUN_STEP_STATUS="DONE"' in run
+assert 'save_state "${step_id}"' in run
+assert 'reboot' in run and 'Auto reboot is not executed' in run
+for name in ('AIO-Sensor-Installer.sh','Sensor-Installer.sh'):
+    menu=fn(contents[name],'main_menu')
+    for label in ('Auto execute all steps (continue from next step based on current state)','Select and run specific step only','Configuration (DRY_RUN, etc.)','Full configuration validation','Script usage guide','View log'):
+        assert label in menu
+print('PASS restored menu labels, DRY_RUN completion and skip/resume contracts')
+
+# Independent behavior tests for the remaining original-flow restorations.
+# A stopped/defined guest is not a reason to reject default-network repair.
+bash(fn(dp,'dp_default_net_replace_safe')+r'''
+log(){ :; }
+virsh(){
+ case "$1:$2" in
+  list:--name) printf '%s\n' "$active";;
+  dumpxml:guest) printf '%s\n' "$fixture_xml";;
+  *) return 99;;
+ esac
+}
+active=''
+dp_default_net_replace_safe
+active=guest
+fixture_xml='<domain><devices><interface type="bridge"><source bridge="other"/></interface></devices></domain>'
+dp_default_net_replace_safe
+fixture_xml='<domain><devices><interface type="network"><source network="default"/></interface></devices></domain>'
+! dp_default_net_replace_safe
+fixture_xml='<domain><devices><interface type="bridge"><source bridge="virbr0"/></interface></devices></domain>'
+! dp_default_net_replace_safe
+fixture_xml='<broken'
+! dp_default_net_replace_safe
+''')
+print('PASS STEP04 actual active network conflict only')
+# Old versions retain optional checksum; modern versions fail on missing
+# checksum or mismatch. Invalid image structure never becomes acceptable.
+bash(fn(dp,'dp_image_format_ok')+fn(dp,'dp_verify_image')+r'''
+t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+printf fixture > "$t/image"
+log(){ :; }
+qemu-img(){ printf '{"format":"%s"}\n' "$fixture_format"; }
+whiptail_yesno(){ [[ "$answer" == yes ]]; }
+fixture_format=qcow2;answer=no
+! dp_verify_image "$t/image"
+dp_verify_image "$t/image" legacy
+dp_verify_image "$t/image" legacy-confirm
+printf '%040d\n' 0 > "$t/image.sha1"
+! dp_verify_image "$t/image" strict
+! dp_verify_image "$t/image" legacy
+! dp_verify_image "$t/image" legacy-confirm
+answer=yes
+dp_verify_image "$t/image" legacy-confirm
+! dp_verify_image "$t/image" strict
+sha1sum "$t/image" > "$t/image.sha1"
+dp_verify_image "$t/image" strict
+fixture_format=raw
+! dp_verify_image "$t/image" legacy-confirm
+''')
+print('PASS original legacy checksum choice, strict modern checksum and image format')
+# Verify that the original whole-host allocation policy is not silently
+# changed by a shared helper; use a non-divisible capacity to test rounding.
+bash(fn(aio,'installer_host_budget')+r'''
+getconf(){ echo 96; }
+awk(){ echo 251; }
+[[ "$(installer_host_budget)" == "96 251 4 30" ]]
+''')
+print('PASS original AIO/Sensor host reserve calculation')
+
+# Verify exact production storage/PCI preflights against synthetic inventory,
+# including an unrelated domain with independent or conflicting resources.
+import json
+from unittest.mock import patch
+import sys
+storage_py=fn(dp,'dp_storage_preflight').split("<<'PY'\n",1)[1].split('\nPY\n',1)[0]
+def test_storage(source_path, free=1200):
+    osnode={'kname':'sda','path':'/dev/sda','type':'disk','size':2000*1024**3,'ro':False,'rm':False,'mountpoints':[None]}
+    data_nodes=[{'kname':n,'path':'/dev/'+n,'type':'disk','size':2000*1024**3,'ro':False,'rm':False,'mountpoints':[None]} for n in ('sdb','sdc')]
+    def fake(args,**kw):
+        if args[:2]==('lsblk','-s'): return 'sda disk\n'
+        if args[0]=='lsblk': return json.dumps({'blockdevices':[osnode,*data_nodes]})
+        if args[0]=='pvs': return json.dumps({'report':[{'pv':[{'pv_name':'/dev/sda1','vg_name':'ubuntu-vg'}]}]})
+        if args[0]=='lvs': return json.dumps({'report':[{'lv':[]}]})
+        if args[0]=='vgs': return json.dumps({'report':[{'vg':[{'vg_name':'ubuntu-vg','vg_free':str(free*1024**3)}]}]})
+        if args[:2]==('virsh','list'): return 'unrelated\n'
+        if args[:2]==('virsh','dumpxml'): return '<domain><devices><disk><source file="'+source_path+'"/></disk></devices></domain>'
+        raise AssertionError(args)
+    with patch.object(sys,'argv',['fixture','/dev/ubuntu-vg/root','ubuntu-vg','sdb','sdc']),patch.object(subprocess,'check_output',side_effect=fake):
+        try:
+            exec(compile(storage_py,'storage-fixture','exec'),{})
+        except SystemExit as e:
+            return e.code
+        return 0
+assert test_storage('/var/lib/libvirt/images/unrelated.qcow2')==0
+assert test_storage('/stellar/dl/images/unrelated.qcow2')==1
+assert test_storage('/dev/sdb')==1
+assert test_storage('/var/lib/libvirt/images/unrelated.qcow2',free=1000)==1
+print('PASS STEP07 independent domain allowed, actual storage conflict/capacity rejected')
+
+pci_py=fn(dp,'dp_step12_preflight').split("<<'PREFLIGHT'\n",1)[1].split('\nPREFLIGHT\n',1)[0]
+with tempfile.TemporaryDirectory(prefix='step12-pci-') as d:
+    pf=Path(d)/'0000:5c:00.1';pf.mkdir()
+    vf=Path(d)/'0000:5c:03.0';vf.mkdir()
+    (pf/'virtfn0').symlink_to(vf)
+    def test_pci(guest_xml):
+        def fake(args,**kw):
+            if args[:2]==['virsh','list']: return 'dl-master\nda-master\nother\n'
+            if args[:2]==['virsh','dumpxml']:
+                return guest_xml if args[2]=='other' else '<domain><devices/></domain>'
+            raise AssertionError(args)
+        with patch.object(sys,'argv',['fixture','dl-master','da-master','BRIDGE',str(pf),'']),patch.object(subprocess,'check_output',side_effect=fake):
+            try:
+                exec(compile(pci_py,'pci-fixture','exec'),{})
+            except SystemExit as e:
+                return e.code
+            return 0
+    assert test_pci('<domain><devices/></domain>')==0
+    assert test_pci('<domain><devices><hostdev type="pci"><source><address domain="0x0000" bus="0x5c" slot="0x03" function="0x0"/></source></hostdev></devices></domain>')==1
+    assert test_pci('<domain><devices><disk><source dev="/dev/mapper/vg_dl-lv_dl"/></disk></devices></domain>')==1
+print('PASS STEP12 independent domain allowed, actual VF and data conflict rejected')
+
+bash(next(l for l in dp.splitlines() if l.startswith('dp_plan_value() {'))+'\n'+fn(dp,'dp_validate_deploy_peer')+r'''
+log(){ :; }
+dp_validate_resource_pair(){ [[ "$*" == "42 46 220 84" || "$*" == "42 44 220 200" ]]; }
+dp_peer_resources(){ printf '%s\n' "$fixture_peer"; }
+dp_installed_memory_gib(){ echo 512; }
+dp_da_minimum_gib(){ echo 84; }
+dp_vm_resources(){ printf 'PEER_CPU=1\nPEER_RAM_GIB=4\n'; }
+dp_memory_total_gib(){ echo 503; }
+getconf(){ echo 96; }
+virsh(){ printf '%s\n' "$fixture_active"; }
+DL_VCPUS=42 DA_VCPUS=46 DL_MEMORY_GB=220 DA_MEMORY_GB=230 DRY_RUN=0
+fixture_peer=PEER_NAME=; fixture_active=''
+DP_DEPLOY_PEER_SNAPSHOT="$fixture_peer"
+dp_validate_deploy_peer DL
+[[ "$DA_MEMORY_GB" == 230 ]]
+fixture_peer=$'PEER_NAME=da-master\nPEER_CPU=44\nPEER_RAM_GIB=200'
+! dp_validate_deploy_peer DL
+DP_DEPLOY_PEER_SNAPSHOT="$fixture_peer"
+fixture_active='other'
+dp_validate_deploy_peer DL
+[[ "$DA_VCPUS/$DA_MEMORY_GB" == 46/230 ]]
+getconf(){ echo 90; }
+! dp_validate_deploy_peer DL
+''')
+print('PASS peer snapshot and actual remaining capacity without rewriting saved settings')
+
+sensor_cleanup=fn(sensor,'step_07_sensor_download').split("<<'SENSOR_CLEANUP_CHECK'\n",1)[1].split('\nSENSOR_CLEANUP_CHECK\n',1)[0]
+with tempfile.TemporaryDirectory(prefix='sensor-cleanup-') as d:
+    root=Path(d)/'mds';root.mkdir()
+    disk=root/'mds.raw';disk.write_text('fixture')
+    seed=Path(d)/'seed.iso';seed.write_text('fixture')
+    def check_sensor_cleanup(root_disk,other_disk=None):
+        def fake(args,**kw):
+            if args[:2]==['virsh','list']: return 'mds\nother\n'
+            if args[:2]==['virsh','domstate']: return 'shut off\n'
+            if args[:2]==['virsh','dumpxml']:
+                if args[2]=='other':
+                    return '<domain><devices>'+('' if not other_disk else '<disk><source file="'+str(other_disk)+'"/></disk>')+'</devices></domain>'
+                return '<domain><devices><disk type="file" device="disk"><source file="'+str(root_disk)+'"/></disk><disk type="file" device="cdrom"><source file="'+str(seed)+'"/></disk></devices></domain>'
+            raise AssertionError(args)
+        with patch.object(sys,'argv',['fixture','mds',str(root)]),patch.object(subprocess,'check_output',side_effect=fake):
+            try:exec(compile(sensor_cleanup,'sensor-cleanup-fixture','exec'),{})
+            except SystemExit as e:return e.code
+            return 0
+    assert check_sensor_cleanup(disk)==0
+    assert check_sensor_cleanup(seed)==1
+    assert check_sensor_cleanup(disk,disk)==1
+    assert disk.exists() and seed.exists()
+print('PASS STEP07 Sensor original cleanup confirmation, scoped storage guard and no foreign-media deletion')

@@ -25,7 +25,7 @@ assert re.search(r"(?i)cat[^\n]*\$\{?CONFIG_FILE", lib) is None
 for name in SCRIPTS:
     script = (ROOT / name).read_text()
     subprocess.run(["bash", "-n", str(ROOT/name)], check=True)
-    assert script.count('"4" "Full configuration validation (read-only)"') == 1
+    assert script.count('"4" "Full configuration validation"') == 1
     assert script.count("menu_full_validation() {") == 1
     assert script.count("build_validation_summary() {") == 1
     assert script.count("# BEGIN GENERATED INSTALLER VALIDATION") == 1
@@ -136,11 +136,12 @@ screen_count=0
 mktemp() { command mktemp "$work/validator.XXXXXXXX"; }
 installer_validation_report() { printf '[OK] ONE valid\n[WARN] TWO review\n'; }
 show_textbox() {
-  [[ "$1" == 'Full Configuration Validation' ]] || exit 19
+  [[ "$1" == 'Full Configuration Validation Summary' ]] || exit 19
   [[ -s "$2" ]] || exit 20
   screen_count=$((screen_count + 1))
 }
 whiptail_yesno() { return 1; }
+whiptail_msgbox() { [[ "$1" == "Validation Completed" ]]; }
 before="$-"
 menu_full_validation
 [[ "$-" == "$before" ]]

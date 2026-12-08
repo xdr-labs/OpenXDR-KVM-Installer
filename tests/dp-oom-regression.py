@@ -15,11 +15,63 @@ for msg in (event["MESSAGE"].replace("pid=1234,","pid=12345,"),event["MESSAGE"].
     assert not ok(record,{**event,"MESSAGE":msg})
 assert not ok(record,{**event,"_BOOT_ID":"different"})
 assert not ok(record,{**event,"__MONOTONIC_TIMESTAMP":"99999999"})
-assert not ok(record,event,now=900_000_001)
+# An installer session can defer the five-minute recovery cron for >10 min.
+# Same-boot, same recorded QEMU identity remains eligible until recovery.
+assert ok(record,event,now=900_000_001)
 assert not ok({**record,"boot":"different"},event)
 assert not ok({**record,"name":"../other"},event)
 assert "shut off (crashed)" in body and "PENDING.exists()" in body and "LOCK_NB" in body
 print("PASS_OOM_exact_PID_boot_cgroup_time_and_lifecycle_guards")
+
+# Real recovery routine with isolated runtime records and mocked virsh.
+# A failed start must preserve the event for the next cron run; a successful
+# start must not consume the newly written QEMU identity.
+import tempfile, json, subprocess
+with tempfile.TemporaryDirectory(prefix="dp-oom-retry-") as tmp:
+    d=pathlib.Path(tmp)
+    old={**record,"pid":2147483646}
+    crash={**event,"MESSAGE":event["MESSAGE"].replace("pid=1234,","pid=2147483646,")}
+    raw=json.dumps(old)+"\n"
+    meta=d/(old["name"]+".lkg.meta.json")
+    pid=d/(old["name"]+".lkg")
+    done=d/(old["name"]+".lkg.recovered")
+    meta.write_text(raw); pid.write_text(str(old["pid"])+"\n")
+    ns.update(RUN=d,PENDING=d/"rename.pending",boot=lambda:boot,mono=lambda:900_000_001,
+              read_safe=lambda p,limit=8192:p.read_text())
+    calls=[]
+    state=["shut off (crashed)"]
+    fail=[True]
+    fresh={**old,"pid":2147483645,"recorded_us":900_000_001}
+    def vir(*args):
+        if args[0]=="domuuid":return old["uuid"]
+        if args[0]=="domstate":return state[0]
+        if args[0]=="start":
+            calls.append(args)
+            if fail[0]:raise subprocess.CalledProcessError(1,["virsh","start"])
+            # Simulate the concurrent start hook writing the next generation.
+            meta.write_text(json.dumps(fresh)+"\n");pid.write_text(str(fresh["pid"])+"\n")
+            return ""
+        raise AssertionError(args)
+    ns["vir"]=vir
+    state[0]="shut off (shutdown)"
+    assert not ns["recover_one"](meta,[crash]) and not calls
+    state[0]="shut off (crashed)"
+    (d/"rename.pending").touch()
+    assert not ns["recover_one"](meta,[crash]) and not calls
+    (d/"rename.pending").unlink()
+    try:ns["recover_one"](meta,[crash])
+    except subprocess.CalledProcessError:pass
+    else:raise AssertionError("failed start was accepted")
+    assert len(calls)==1 and meta.read_text()==raw and not done.exists()
+    fail[0]=False
+    assert ns["recover_one"](meta,[crash])
+    assert len(calls)==2 and done.read_text()==raw
+    assert json.loads(meta.read_text())==fresh
+    # Even if the old generation remains on disk, success is not replayed.
+    meta.write_text(raw);pid.write_text(str(old["pid"])+"\n")
+    assert not ns["recover_one"](meta,[crash]) and len(calls)==2
+print("PASS OOM delayed recovery, failed-start retry, successful-generation deduplication and fresh identity preservation")
+
 
 # Test the actual renderers, atomic helper installation, and live-domain seeding
 # against a temporary filesystem and mocked libvirt (no guest lifecycle calls).
