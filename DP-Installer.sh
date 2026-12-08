@@ -7045,7 +7045,6 @@ LOCK = pathlib.Path("/run/xdr-installer/installer.lock")
 PENDING = pathlib.Path("/root/xdr-installer/state/rename-vm.pending")
 NAME = re.compile(r"(?:dl|da)-(?:master|worker[1-9][0-9]{0,5})")
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-MAX_AGE_US = 600_000_000
 
 def read_safe(p, limit=8192):
     fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -7113,9 +7112,10 @@ def record(name):
     raise SystemExit(1)
 
 def matching_event(r, entries, now, current_boot):
-    # Require the exact current boot, a bounded fresh kernel event AFTER the
-    # last observed identity, exact PID and exact QEMU cgroup. A generic
-    # "Killed process" line or PID prefix is never enough.
+    # Require the exact current boot, a kernel event AFTER the last observed
+    # identity, exact PID and exact QEMU cgroup. A generic "Killed process"
+    # line or PID prefix is never enough. Installer maintenance can defer the
+    # cron job; do not expire a proven crash solely due to that deferral.
     try:
         if (r["version"]!=1 or r["boot"]!=current_boot or
             type(r["pid"]) is not int or r["pid"]<=1 or
@@ -7126,7 +7126,7 @@ def matching_event(r, entries, now, current_boot):
         for x in entries:
             if x.get("_BOOT_ID","")!=current_boot.replace("-",""): continue
             ts=int(x.get("__MONOTONIC_TIMESTAMP","0"))
-            if not max(r["recorded_us"],now-MAX_AGE_US)<=ts<=now: continue
+            if not r["recorded_us"]<=ts<=now: continue
             m=re.search(r"(?:^| )oom-kill:.*(?:^|,)task_memcg=([^,]+),task=(qemu-system[^,]*),pid=([0-9]+)(?:,|$)",x.get("MESSAGE",""))
             if m and int(m[3])==r["pid"] and m[1] in r["cgroups"]:
                 return True
@@ -7148,27 +7148,39 @@ def recover():
         except BlockingIOError:return
         if PENDING.exists() or PENDING.is_symlink():return
         try:
-            output=subprocess.check_output(["journalctl","-k","-b","--since=-10 minutes","-o","json","--no-pager"],
+            output=subprocess.check_output(["journalctl","-k","-b","--grep=oom-kill:","-o","json","--no-pager"],
                 text=True,timeout=20,stderr=subprocess.DEVNULL)
             entries=[json.loads(x) for x in output.splitlines() if x]
         except (OSError,ValueError,subprocess.SubprocessError):return
         for file in RUN.glob("*.lkg.meta.json"):
-            name=file.name.removesuffix(".lkg.meta.json")
-            if not NAME.fullmatch(name):continue
             try:
-                r=json.loads(read_safe(file)); pid=int(read_safe(RUN/(name+".lkg"),128))
-                if r["name"]!=name or r["pid"]!=pid or not matching_event(r,entries,mono(),boot()):continue
-                if (pathlib.Path("/proc")/str(pid)).exists():continue
-                if any((RUN/(name+x)).exists() or (RUN/(name+x)).is_symlink() for x in (".pid",".xml")):continue
-                u=r["uuid"]
-                if vir("domuuid",name)!=u or vir("domstate",u,"--reason")!="shut off (crashed)":continue
-                if PENDING.exists() or read_safe(file)!=json.dumps(r)+"\n":continue
-                # Consume the event before starting, so a failed start never
-                # loops against a stale event. New hook writes fresh identity.
-                file.unlink()
-                vir("start",u)
+                recover_one(file,entries)
             except (OSError,KeyError,ValueError,subprocess.SubprocessError):
                 continue
+
+def recover_one(file, entries):
+    name=file.name.removesuffix(".lkg.meta.json")
+    if not NAME.fullmatch(name):return False
+    raw=read_safe(file)
+    r=json.loads(raw); pid=int(read_safe(RUN/(name+".lkg"),128))
+    if r["name"]!=name or r["pid"]!=pid or not matching_event(r,entries,mono(),boot()):return False
+    if (pathlib.Path("/proc")/str(pid)).exists():return False
+    if any((RUN/(name+x)).exists() or (RUN/(name+x)).is_symlink() for x in (".pid",".xml")):return False
+    u=r["uuid"]
+    if vir("domuuid",name)!=u or vir("domstate",u,"--reason")!="shut off (crashed)":return False
+    # Retain the exact evidence until virsh start succeeds. The asynchronous
+    # QEMU hook may already have recorded a new identity when start returns;
+    # never delete or overwrite that newer record. Mark only this generation
+    # as recovered, so a subsequent cron invocation cannot replay it.
+    consumed=RUN/(name+".lkg.recovered")
+    try:
+        if read_safe(consumed)==raw:return False
+    except FileNotFoundError:
+        pass
+    if PENDING.exists() or PENDING.is_symlink() or read_safe(file)!=raw:return False
+    vir("start",u)
+    atomic(consumed,raw)
+    return True
 
 def main():
     if os.geteuid()!=0:raise SystemExit(1)
