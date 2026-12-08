@@ -136,11 +136,12 @@ screen_count=0
 mktemp() { command mktemp "$work/validator.XXXXXXXX"; }
 installer_validation_report() { printf '[OK] ONE valid\n[WARN] TWO review\n'; }
 show_textbox() {
-  [[ "$1" == 'Full Configuration Validation' ]] || exit 19
+  [[ "$1" == 'Full Configuration Validation Summary' ]] || exit 19
   [[ -s "$2" ]] || exit 20
   screen_count=$((screen_count + 1))
 }
 whiptail_yesno() { return 1; }
+whiptail_msgbox() { [[ "$1" == "Validation Completed" ]]; }
 before="$-"
 menu_full_validation
 [[ "$-" == "$before" ]]

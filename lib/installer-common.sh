@@ -204,11 +204,10 @@ installer_host_budget() {
   cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null) || return 1
   mem_gib=$(awk '/^MemTotal:/ {print int($2 / 1048576); exit}' /proc/meminfo) || return 1
   [[ "${cpus}" =~ ^[1-9][0-9]{0,5}$ && "${mem_gib}" =~ ^[1-9][0-9]{0,5}$ ]] || return 1
+  # Original AIO/Sensor resource policy; validate capacity without inventing
+  # a new reserve or altering the original rounding.
   keep_cpus=4
-  (( cpus < 8 )) && keep_cpus=2
-  (( cpus < 4 )) && keep_cpus=1
-  keep_mem_gib=$(((mem_gib * 12 + 99) / 100))
-  (( keep_mem_gib < 4 )) && keep_mem_gib=4
+  keep_mem_gib=$((mem_gib * 12 / 100))
   printf '%s %s %s %s\n' "${cpus}" "${mem_gib}" "${keep_cpus}" "${keep_mem_gib}"
 }
 

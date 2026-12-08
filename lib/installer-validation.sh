@@ -687,10 +687,19 @@ menu_full_validation() {
     rm -f -- "${report_file}" "${summary_file}"
     return 1
   fi
-  show_textbox 'Full Configuration Validation' "${summary_file}"
-  if whiptail_yesno 'Full Configuration Validation - Details' 'View the full read-only validation report?'; then
-    show_textbox 'Full Configuration Validation - Details' "${report_file}"
+  show_textbox 'Full Configuration Validation Summary' "${summary_file}" || true
+  if whiptail_yesno 'View Detailed Log' "$(center_message 'Do you want to view the detailed validation log?\n\nThis will show all command outputs and detailed information.')"; then
+    # The original pager alters errexit internally. Isolate it so the menu
+    # can return without changing its caller's shell options.
+    if [[ "$profile" == dp ]]; then
+      (show_paged 'Full Configuration Validation Results (Detailed Log)' "${report_file}") || true
+    else
+      (show_paged 'Full Configuration Validation Results (Detailed Log)' "${report_file}" no-clear) || true
+    fi
   fi
   rm -f -- "${report_file}" "${summary_file}"
+  if [[ "$profile" == dp ]]; then
+    whiptail_msgbox 'Validation Completed' 'Full configuration validation has completed.\n\nYou are now returning to the main menu.\n\n(This is not a script exit.)' 14 75 || true
+  fi
   return 0
 }
