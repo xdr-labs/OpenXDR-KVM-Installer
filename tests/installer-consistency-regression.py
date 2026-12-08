@@ -112,10 +112,15 @@ DRY_RUN=1
 STEP01_LINK_SCAN_REAL=1
 log() { :; }
 modified=0
-mark_modified() { modified=1; }
+sudo() { [[ "$*" == "ip link set fixture-nic up" ]] && printf 'called\n'; }
 ''' + fn(source,'run_cmd') + fn(source,'run_cmd_linkscan') + r'''
-run_cmd_linkscan mark_modified
-[[ "$modified" == 0 ]]
+run_cmd_linkscan "sudo ip link set fixture-nic up"
+grep -qx called "$LOG_FILE"
+! run_cmd_linkscan 'touch /tmp/forbidden'
+: > "$LOG_FILE"
+STEP01_LINK_SCAN_REAL=0
+run_cmd_linkscan "sudo ip link set fixture-nic up"
+! grep -qx called "$LOG_FILE"
 DRY_RUN=0
 if run_cmd 'false'; then exit 77; fi
 ''')
@@ -526,3 +531,83 @@ assert 'dp_saved_firewall apply || return 1' in dp.split('step_08_libvirt_hooks(
 assert 'dp_saved_firewall apply || return 1' in dp.split('step_13_install_dp_cli() {',1)[1].split('# --- STEP 14:',1)[0]
 assert 'dp_firewall_boot_validation' in fn(dp,'dp_boot_recovery_validation')
 print('PASS exact managed runtime firewall migration, custom rule preservation, preview, restore-test refusal, atomic backup and idempotence')
+
+# Owner contract: no automatic OS VG expansion. Existing target LV capacity
+# is reclaimed only for the explicitly requested reset.
+body=fn(dp,'step_07_lvm_storage')
+assert 'dp_os_vg_expand' not in dp
+assert 'automatic expansion is not performed' in fn(dp,'dp_storage_preflight')
+assert '1090*1024**3' in fn(dp,'dp_storage_preflight')
+assert body.index('dp_storage_preflight ') < body.index('cleanup_dl_da_vm_and_images ')
+assert body.index('free_bytes >= 1090*1024**3') < body.index('lvcreate --yes --wipesignatures y -L 545G')
+assert 'RESET DL DA DATA' not in body
+print('PASS STEP07 capacity preflight, no automatic OS VG expansion and final size check')
+
+# A stored override is not a recommendation to silently rewrite it.
+bash(fn(dp,'dp_apply_resource_defaults')+next(line for line in dp.splitlines() if line.startswith('dp_plan_value() {'))+'\n'+r'''
+dp_resource_recommendations(){ printf '%s\n' DL_VCPUS=42 DA_VCPUS=46 TOTAL_MEMORY_GB=503 INSTALLED_MEMORY_GB=512 DA_MEMORY_GB=220; }
+dp_memory_plan(){ printf '%s\n' DL_MEMORY_GB=220; }
+DL_VCPUS=50 DA_VCPUS=49 DL_MEMORY_GB=166 DA_MEMORY_GB=178
+dp_apply_resource_defaults
+[[ "$DL_VCPUS/$DA_VCPUS/$DL_MEMORY_GB/$DA_MEMORY_GB" == 50/49/166/178 ]]
+unset DL_VCPUS DA_VCPUS DL_MEMORY_GB DA_MEMORY_GB
+dp_apply_resource_defaults
+[[ "$DL_VCPUS/$DA_VCPUS/$DL_MEMORY_GB/$DA_MEMORY_GB" == 42/46/220/220 ]]
+''')
+print('PASS saved resource overrides preserved, new defaults unchanged')
+
+# Both NIC families use the selected mode; no new mode selection or forced
+# VF creation on Bridge. Run STEP06's real driver section with a fake PF.
+driver_section=fn(dp,'step_06_ntpsec').split('  # 0) Summarize current time / NTP state',1)[0]+'\n  return 0\n}\n'
+with tempfile.TemporaryDirectory(prefix='nic-mode-') as tmp:
+    t=Path(tmp)
+    (t/'pf').mkdir()
+    for name in ('i40e','ice','bnxt_en'):
+        (t/name).mkdir()
+    driver_section=driver_section.replace('/tmp/xdr_step06_info.txt',str(t/'info'))
+    bash('t='+str(t)+'\n'+driver_section+r'''
+load_config(){ :; }
+log(){ printf '%s\n' "$*" >> "$t/log"; }
+dp_cluster_pf_path(){ echo "$t/pf"; }
+dp_validate_pf_capacity(){ echo vf-check >> "$t/log"; }
+modprobe(){ [[ "$*" == '-n vfio-pci' ]]; }
+modinfo(){ return 0; }
+lsmod(){ :; }
+run_cmd(){ echo "$*" >> "$t/log"; [[ "$*" == *modprobe* ]]; }
+DRY_RUN=1
+for driver in i40e ice bnxt_en; do
+  ln -sfn "$t/$driver" "$t/pf/driver"
+  for mode in BRIDGE SRIOV; do
+    : > "$t/log"
+    CLUSTER_NIC_TYPE="$mode"
+    step_06_ntpsec
+    [[ "$CLUSTER_NIC_TYPE" == "$mode" ]]
+    if [[ "$mode" == BRIDGE ]]; then
+      ! grep -q vf-check "$t/log"
+      ! grep -q 'Would build and install' "$t/log"
+    else
+      grep -q vf-check "$t/log"
+      if [[ "$driver" == bnxt_en ]]; then
+        ! grep -q 'Would build and install' "$t/log"
+      else
+        grep -q 'Would build and install' "$t/log"
+      fi
+    fi
+  done
+done
+''')
+print('PASS Intel i40e/ice and Broadcom bnxt_en, both Bridge/SRIOV STEP06 paths')
+
+# Simulation must mark success, without executing a reboot. Skips must be
+# distinct from cancellation.
+run=fn(dp,'run_step')
+assert 'STEP SIMULATED' not in run
+assert 'RUN_STEP_STATUS="SKIPPED"' in run
+assert 'RUN_STEP_STATUS="DONE"' in run
+assert 'save_state "${step_id}"' in run
+assert 'reboot' in run and 'Auto reboot is not executed' in run
+for name in ('AIO-Sensor-Installer.sh','Sensor-Installer.sh'):
+    menu=fn(contents[name],'main_menu')
+    for label in ('Auto execute all steps (continue from next step based on current state)','Select and run specific step only','Configuration (DRY_RUN, etc.)','Full configuration validation','Script usage guide','View log'):
+        assert label in menu
+print('PASS restored menu labels, DRY_RUN completion and skip/resume contracts')

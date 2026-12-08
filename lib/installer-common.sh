@@ -126,8 +126,20 @@ run_cmd() {
 }
 
 run_cmd_linkscan() {
-  # A stored STEP01_LINK_SCAN_REAL=1 never overrides simulation mode.
-  run_cmd "$@"
+  local cmd="$*"
+  if [[ "${DRY_RUN:-1}" == 1 && "${STEP01_LINK_SCAN_REAL:-1}" == 1 ]]; then
+    # Preserve STEP01's original temporary physical link-scan exception.
+    # No other command may bypass simulation through this helper.
+    if [[ "$cmd" =~ ^sudo\ ip\ link\ set\ [A-Za-z0-9_.:-]+\ (up|down)$ ]]; then
+      local DRY_RUN=0
+      log "[RUN-LINKSCAN] $cmd"
+      run_cmd "$cmd"
+      return $?
+    fi
+    log '[ERROR] Invalid STEP01 link-scan command.'
+    return 1
+  fi
+  run_cmd "$cmd"
 }
 
 # Pure preflight: never remove a VG that spans an unselected PV or the root VG.

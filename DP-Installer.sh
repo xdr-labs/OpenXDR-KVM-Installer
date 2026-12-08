@@ -92,7 +92,7 @@ STEP_NAMES=(
   "Rename NICs / switch to ifupdown and configure networking"
   "Install and configure KVM / Libvirt"
   "Tune kernel parameters / KSM / swap"
-  "Verify selected NIC driver and configure NTPsec"
+  "Configure SR-IOV drivers (iavf/i40evf) + NTPsec"
   "LVM storage (DL/DA root + data)"
   "libvirt hooks and OOM recovery scripts"
   "Download DP image and deployment scripts"
@@ -236,8 +236,20 @@ run_cmd() {
 }
 
 run_cmd_linkscan() {
-  # A stored STEP01_LINK_SCAN_REAL=1 never overrides simulation mode.
-  run_cmd "$@"
+  local cmd="$*"
+  if [[ "${DRY_RUN:-1}" == 1 && "${STEP01_LINK_SCAN_REAL:-1}" == 1 ]]; then
+    # Preserve STEP01's original temporary physical link-scan exception.
+    # No other command may bypass simulation through this helper.
+    if [[ "$cmd" =~ ^sudo\ ip\ link\ set\ [A-Za-z0-9_.:-]+\ (up|down)$ ]]; then
+      local DRY_RUN=0
+      log "[RUN-LINKSCAN] $cmd"
+      run_cmd "$cmd"
+      return $?
+    fi
+    log '[ERROR] Invalid STEP01 link-scan command.'
+    return 1
+  fi
+  run_cmd "$cmd"
 }
 
 # Pure preflight: never remove a VG that spans an unselected PV or the root VG.
@@ -1454,8 +1466,8 @@ dp_apply_resource_defaults() {
   if plan=$(dp_resource_recommendations 2>/dev/null); then
     local max_dl max_da
     max_dl=$(dp_plan_value "$plan" DL_VCPUS); max_da=$(dp_plan_value "$plan" DA_VCPUS)
-    if [[ ! "${DL_VCPUS:-}" =~ ^[1-9][0-9]{0,5}$ ]] || (( DL_VCPUS > max_dl )); then DL_VCPUS="$max_dl"; fi
-    if [[ ! "${DA_VCPUS:-}" =~ ^[1-9][0-9]{0,5}$ ]] || (( DA_VCPUS > max_da )); then DA_VCPUS="$max_da"; fi
+    : "${DL_VCPUS:=$max_dl}"
+    : "${DA_VCPUS:=$max_da}"
     : "${DA_MEMORY_GB:=$(dp_plan_value "$plan" DA_MEMORY_GB)}"
     total=$(dp_plan_value "$plan" TOTAL_MEMORY_GB)
     installed=$(dp_plan_value "$plan" INSTALLED_MEMORY_GB)
@@ -1533,7 +1545,7 @@ dp_prompt_deploy_memory() {
     max_dl=$((budget-reserve))
     ((max_dl >= 1)) || return 1
     dl_default=$(dp_plan_value "$base" DL_MEMORY_GB)
-    if [[ "${DP_RAM_POLICY_REV:-0}" == 2 && "${DL_MEMORY_GB:-}" =~ ^[1-9][0-9]{0,5}$ ]] && ((DL_MEMORY_GB <= max_dl)); then
+    if [[ "${DL_MEMORY_GB:-}" =~ ^[1-9][0-9]{0,5}$ ]] && ((DL_MEMORY_GB <= max_dl)); then
       dl_default=$DL_MEMORY_GB
     fi
     ((dl_default <= max_dl)) || dl_default=$max_dl
@@ -1547,7 +1559,7 @@ dp_prompt_deploy_memory() {
       # Store a valid DA recommendation; this is not a DA deployment or prompt.
       max_da=$((budget-DL_MEMORY_GB))
       da_default=$(dp_plan_value "$base" DA_MEMORY_GB)
-      if [[ "${DP_RAM_POLICY_REV:-0}" == 2 && "${DA_MEMORY_GB:-}" =~ ^[1-9][0-9]{0,5}$ ]] && ((DA_MEMORY_GB >= min_da && DA_MEMORY_GB <= max_da)); then
+      if [[ "${DA_MEMORY_GB:-}" =~ ^[1-9][0-9]{0,5}$ ]] && ((DA_MEMORY_GB >= min_da && DA_MEMORY_GB <= max_da)); then
         da_default=$DA_MEMORY_GB
       fi
       ((da_default <= max_da)) || da_default=$max_da
@@ -1558,7 +1570,7 @@ dp_prompt_deploy_memory() {
     max_da=$((budget-DL_MEMORY_GB))
     ((max_da >= min_da)) || { log "[ERROR] Existing/planned DL leaves less than $min_da GiB for DA. Reduce DL allocation before deploying DA."; return 1; }
     da_default=$(dp_plan_value "$base" DA_MEMORY_GB)
-    if [[ "${DP_RAM_POLICY_REV:-0}" == 2 && "${DA_MEMORY_GB:-}" =~ ^[1-9][0-9]{0,5}$ ]] && ((DA_MEMORY_GB >= min_da && DA_MEMORY_GB <= max_da)); then
+    if [[ "${DA_MEMORY_GB:-}" =~ ^[1-9][0-9]{0,5}$ ]] && ((DA_MEMORY_GB >= min_da && DA_MEMORY_GB <= max_da)); then
       da_default=$DA_MEMORY_GB
     fi
     ((da_default <= max_da)) || da_default=$max_da
@@ -1783,7 +1795,9 @@ try:
             for m in c.get('mountpoints') or []:
                 if m in root_targets.values() and target_paths.get(path)!=m: fail('wrong device mounted at '+m)
     free=[int(float(v['vg_free'])) for v in vg if v['vg_name'].strip()==osvg]
-    if len(free)!=1 or free[0]+sum(int(float(v['lv_size'])) for v in roots)<1090*1024**3: fail('insufficient OS VG space for two 545 GiB root LVs; expand the OS VG separately')
+    if len(free)!=1: fail('cannot determine OS VG free space')
+    if free[0]+sum(int(float(v['lv_size'])) for v in roots)<1090*1024**3:
+        fail('insufficient OS VG space for two 545 GiB root LVs; automatic expansion is not performed')
     domains=command('virsh','list','--all','--name').splitlines()
     if any(v and not re.fullmatch(r'(dl|da)-[A-Za-z0-9][A-Za-z0-9.-]*',v) for v in domains): fail('unrelated VM exists on this host')
     print('Storage scope verified: OS protected; selected data disks and exact DL/DA LVs only.')
@@ -2092,7 +2106,7 @@ load_config() {
 
   # Defaults (set only if missing)
   : "${DRY_RUN:=1}"  # Default DRY_RUN=1 (safe mode)
-  : "${STEP01_LINK_SCAN_REAL:=0}"
+  : "${STEP01_LINK_SCAN_REAL:=1}"
   : "${DP_VERSION:=6.5.0}"
   : "${ACPS_USERNAME:=}"
   : "${ACPS_BASE_URL:=https://acps.stellarcyber.ai}"
@@ -2711,7 +2725,6 @@ load_state() {
 }
 
 save_state() {
-  [[ "${DRY_RUN:-0}" != 1 ]] || return 0
   local step_id="$1"
   cat > "${STATE_FILE}" <<EOF
 LAST_COMPLETED_STEP="${step_id}"
@@ -2786,7 +2799,7 @@ run_step() {
 
   # STEP 06 always includes SR-IOV driver installation + NTPsec
   if [[ "${step_id}" == "06_ntpsec" ]]; then
-    step_name="Verify selected NIC driver and configure NTPsec"
+    step_name="Configure SR-IOV drivers (iavf/i40evf) + NTPsec"
   fi
 
   # Confirm whether to run this STEP
@@ -2872,12 +2885,14 @@ run_step() {
     log "===== STEP CANCELED: ${step_id} - ${step_name} ====="
     RUN_STEP_STATUS="CANCELED"
     return 0
-  elif [[ "${rc}" -eq 0 ]]; then
-    if [[ "${DRY_RUN}" -eq 1 ]]; then
-      RUN_STEP_STATUS="SIMULATED"
-      log "===== STEP SIMULATED: ${step_id} - ${step_name} ====="
-      return 0
+  elif [[ "${rc}" -eq 3 && ( "$step_id" == 02_hwe_kernel || "$step_id" == 07_lvm_storage ) ]]; then
+    RUN_STEP_STATUS="SKIPPED"
+    log "===== STEP SKIPPED (already configured): ${step_id} ====="
+    if ! save_state "${step_id}"; then
+      RUN_STEP_STATUS="FAILED"
     fi
+    return 0
+  elif [[ "${rc}" -eq 0 ]]; then
     RUN_STEP_STATUS="DONE"
     log "===== STEP DONE: ${step_id} - ${step_name} ====="
     if ! save_state "${step_id}"; then
@@ -4264,6 +4279,8 @@ step_02_hwe_kernel() {
 
     if [[ ${skip_rc} -eq 0 ]]; then
       log "User chose to skip STEP 02 entirely (HWE kernel already detected: ${hwe_status_detail})."
+      return 3
+    elif [[ ${skip_rc} -ne 1 ]]; then
       return 2
     fi
   fi
@@ -4721,11 +4738,6 @@ step_03_nic_ifupdown() {
       whiptail_msgbox 'STEP 03 - SR-IOV unavailable' 'Selected cluster PF cannot supply the configured VFs. Check STEP 01 or change Cluster Interface Type in Configuration.' 12 85
       return 1
     }
-  fi
-  if [[ "$DRY_RUN" == 0 ]] && command -v virsh >/dev/null 2>&1; then
-    local active_vms
-    active_vms=$(virsh list --name) || return 1
-    [[ -z "$active_vms" ]] || { log '[ERROR] Stop all VMs before reconfiguring host networking.'; return 1; }
   fi
   : "${CLUSTER_BRIDGE_NAME:=br-cluster}"
 
@@ -5742,9 +5754,6 @@ step_04_kvm_libvirt() {
   fi
 
   if [[ "${DRY_RUN}" -eq 0 ]] && command -v virsh >/dev/null 2>&1; then
-    local running_domains
-    running_domains=$(virsh list --name) || return 1
-    [[ -z "${running_domains//[[:space:]]/}" ]] || { log '[ERROR] STEP 04: stop running domains before package/service changes.'; return 1; }
     if ! dp_default_net_desired; then dp_default_net_replace_safe || return 1; fi
   fi
 
@@ -6458,22 +6467,100 @@ step_06_ntpsec() {
   local tmp_info="/tmp/xdr_step06_info.txt"
   : > "${tmp_info}"
 
-  # HWE provides the host PF driver. A managed libvirt hostdev uses vfio-pci;
-  # guest VF drivers are part of the guest OS, not a host-side iavf build.
   local mode="${CLUSTER_NIC_TYPE:-BRIDGE}" pf driver
+  pf=$(dp_cluster_pf_path) || { log '[ERROR] Selected cluster NIC unavailable. Run STEP 01.'; return 1; }
+  [[ -L "$pf/driver" ]] || { log '[ERROR] Selected cluster NIC has no bound driver.'; return 1; }
+  driver=$(basename "$(readlink -f "$pf/driver")") || return 1
   case "$mode" in
-    BRIDGE) log '[STEP 06] Bridge mode: no SR-IOV driver installation required.' ;;
+    BRIDGE) ;;
     SRIOV)
-      pf=$(dp_cluster_pf_path) || return 1
       dp_validate_pf_capacity "$pf" "${CLTR0_NUMVFS:-2}" || return 1
-      [[ -L "$pf/driver" ]] || { log '[ERROR] Selected PF has no bound HWE driver.'; return 1; }
-      driver=$(basename "$(readlink -f "$pf/driver")") || return 1
-      modprobe -n vfio-pci >/dev/null 2>&1 || { log '[ERROR] vfio-pci is unavailable in the running HWE kernel.'; return 1; }
-      log "[STEP 06] Cluster PF driver: $driver; vfio-pci available. No external VF driver build."
+      modprobe -n vfio-pci >/dev/null 2>&1 || { log '[ERROR] vfio-pci is unavailable.'; return 1; }
       ;;
-    *) log '[ERROR] Invalid cluster NIC mode.'; return 1 ;;
+    *) return 1 ;;
   esac
-  printf 'Cluster NIC mode: %s\nHost PF driver: %s\n' "$mode" "${driver:-not required}" >> "$tmp_info"
+  printf 'Cluster NIC mode: %s\nHost PF driver: %s\n' "$mode" "$driver" >> "$tmp_info"
+  case "$mode:$driver" in
+    SRIOV:i40e|SRIOV:ice)
+  #######################################
+  # 0) Install SR-IOV iavf(i40evf) driver
+  #######################################
+  log "[STEP 06] Starting SR-IOV iavf(i40evf) driver install"
+
+  local iavf_url="https://github.com/intel/ethernet-linux-iavf/releases/download/v4.13.16/iavf-4.13.16.tar.gz"
+
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log "[DRY-RUN] Would install packages needed to build iavf driver"
+    log "[DRY-RUN] Would download iavf driver from: ${iavf_url}"
+    log "[DRY-RUN] Would build and install iavf driver"
+  elif modinfo iavf >/dev/null 2>&1 || modinfo i40evf >/dev/null 2>&1; then
+    log "[STEP 06] Existing HWE VF driver available; skip external build."
+  else
+    echo "=== Installing packages needed to build iavf driver (apt-get) ==="
+    run_cmd "sudo apt-get update -y" || return 1
+    run_cmd "sudo apt-get install -y build-essential linux-headers-$(uname -r) curl" || return 1
+
+    echo
+    echo "=== Downloading iavf driver archive (curl progress below) ==="
+    (
+      cd /tmp || exit 1
+      curl -fL -o iavf-4.13.16.tar.gz "${iavf_url}" || exit 1
+    )
+    local rc=$?
+    if [[ "${rc}" -ne 0 ]]; then
+      log "[ERROR] Failed to download iavf driver (rc=${rc})"
+      whiptail_msgbox "STEP 06 - iavf download failed" "Failed to download iavf driver (${iavf_url}).\n\nCheck network or GitHub access and retry." 12 80
+      return 1
+    fi
+    echo "=== iavf driver download complete ==="
+    log "[STEP 06] iavf driver download complete"
+
+    echo
+    echo "=== Building / installing iavf driver (may take time) ==="
+    (
+      cd /tmp || exit 1
+      tar xzf iavf-4.13.16.tar.gz || exit 1
+      cd iavf-4.13.16/src || exit 1
+      make || exit 1
+      sudo make install || exit 1
+      sudo depmod -a
+    )
+    rc=$?
+    if [[ "${rc}" -ne 0 ]]; then
+      log "[ERROR] Failed to build/install iavf driver (rc=${rc})"
+      whiptail_msgbox "STEP 06 - iavf build/install failed" "Failed to build or install iavf driver.\n\nCheck /var/log/xdr-installer.log." 12 80
+      return 1
+    fi
+    echo "=== iavf driver build / install complete ==="
+    log "[STEP 06] iavf driver build / install complete"
+  fi
+
+  #######################################
+  # 1) Verify/apply SR-IOV VF driver (iavf/i40evf)
+  #######################################
+  log "[STEP 06] Attempting to load iavf/i40evf modules"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log "[DRY-RUN] Would load iavf/i40evf modules"
+  else
+    run_cmd "sudo modprobe iavf 2>/dev/null || sudo modprobe i40evf 2>/dev/null" || return 1
+  fi
+
+  {
+    echo "--------------------------------------"
+    echo "[SR-IOV] iavf(i40evf) driver install and load"
+    echo "  - URL : ${iavf_url}"
+    echo
+    echo "# lsmod | grep -E '^(iavf|i40evf)\\b'"
+    lsmod | grep -E '^(iavf|i40evf)\b' || echo "No loaded iavf/i40evf modules."
+    echo
+  } >> "${tmp_info}"
+
+
+      ;;
+    *)
+      log "[STEP 06] $mode / $driver: retaining native HWE driver; Intel VF build not required."
+      ;;
+  esac
 
   #######################################
   # 0) Summarize current time / NTP state
@@ -6505,7 +6592,7 @@ step_06_ntpsec() {
 
   # Temporarily disable set -e to handle cancel gracefully
   set +e
-  whiptail_yesno "STEP 06 - confirmation" "After checking the selected NIC driver, configure NTPsec on the host.\n\nProceed?"
+  whiptail_yesno "STEP 06 - confirmation" "After configuring the applicable NIC driver, configure NTPsec on the host.\n\nProceed?"
   local confirm_rc=$?
   set -e
 
@@ -6641,7 +6728,9 @@ EOF
     echo
     local sriov_modules
     sriov_modules=$(lsmod | grep -E '^(iavf|i40evf)\b' 2>/dev/null || echo "No loaded modules")
-    if [[ "${sriov_modules}" == *"No loaded"* ]]; then
+    if [[ "$mode" == BRIDGE || ( "$driver" != i40e && "$driver" != ice ) ]]; then
+      echo "  • Native PF driver: $driver (Intel iavf not applicable)"
+    elif [[ "${sriov_modules}" == *"No loaded"* ]]; then
       echo "  ⚠️  ${sriov_modules}"
       echo "     (Driver may need to be loaded manually or after reboot)"
     else
@@ -6705,7 +6794,7 @@ EOF
 step_07_lvm_storage() {
   log '[STEP 07] Start LVM storage configuration'
   load_config
-  local root_dev UBUNTU_VG d current_ids recorded_ids rootlv path target active open_count domains vm selected_pv p rows stripes extents min_free
+  local root_dev UBUNTU_VG d current_ids recorded_ids rootlv path target active open_count domains vm selected_pv p rows stripes
   local -a disks=() old_pvs=() parts=() vms=() children=()
   local -A selected_devices=()
   root_dev=$(findmnt -n -o SOURCE /) || return 1
@@ -6720,7 +6809,7 @@ step_07_lvm_storage() {
   fi
   if lvs vg_dl/lv_dl >/dev/null 2>&1 && dp_verify_mount /stellar/dl lv_dl_root && dp_verify_mount /stellar/da lv_da_root; then
     if whiptail_yesno 'STEP 07 - appears already configured' 'DL/DA and data volumes already exist. Skip this STEP?'; then
-      log '[STEP 07] Reset skipped by user.'; return 2
+      log '[STEP 07] Reset skipped by user.'; return 3
     else
       local skip_rc=$?
       [[ "$skip_rc" == 1 ]] || return 2
@@ -6739,9 +6828,6 @@ step_07_lvm_storage() {
   show_textbox 'STEP 07 - Pre-execution warning and actions' "$tmp_info" || { rm -f "$tmp_info"; return 2; }
   rm -f "$tmp_info"
   if ! whiptail_yesno 'STEP 07 - WARNING' "Permanently reset DL Root, DA Root and all data on ${DATA_SSD_LIST}? The OS LV is preserved. Continue?"; then return 2; fi
-  local typed
-  typed=$(whiptail_inputbox 'STEP 07 - Confirm reset' 'Type RESET DL DA DATA to confirm permanent deletion of the three target volumes.' '' 12 80) || return 2
-  [[ "$typed" == 'RESET DL DA DATA' ]] || return 2
   domains=$(virsh list --all --name) || return 1
   while IFS= read -r vm; do [[ -z "$vm" ]] || vms+=("$vm"); done <<< "$domains"
   if ((${#vms[@]})); then
@@ -6827,12 +6913,11 @@ step_07_lvm_storage() {
   done
   pvcreate --yes --zero y "${parts[@]}" || return 1
   vgcreate vg_dl "${parts[@]}" || return 1
-  # Use the smallest PV's available extents for an even stripe width on mixed-size SSDs.
-  rows=$(pvs --noheadings -o pv_pe_count,pv_pe_alloc_count --select vg_name=vg_dl) || return 1
-  min_free=$(awk 'NF==2 && $1~/^[0-9]+$/ && $2~/^[0-9]+$/ {f=$1-$2; if(!n++ || f<m)m=f} END {if(n==expected && m>0) print m}' expected="${#parts[@]}" <<< "$rows")
-  [[ "$min_free" =~ ^[1-9][0-9]*$ ]] || return 1
-  stripes=${#parts[@]}; extents=$((stripes*min_free))
-  lvcreate --yes --wipesignatures y --extents "$extents" --stripes "$stripes" --name lv_dl vg_dl || return 1
+  stripes=${#parts[@]}
+  lvcreate --yes --wipesignatures y --extents 100%FREE --stripes "$stripes" --name lv_dl vg_dl || return 1
+  local free_bytes
+  free_bytes=$(vgs --noheadings --units b --nosuffix -o vg_free "$UBUNTU_VG" | awk 'NF{printf "%.0f", $1}') || return 1
+  [[ "$free_bytes" =~ ^[0-9]+$ ]] && (( free_bytes >= 1090*1024**3 )) || { log '[ERROR] Insufficient OS VG capacity after reset.'; return 1; }
   for rootlv in lv_dl_root lv_da_root; do
     lvcreate --yes --wipesignatures y -L 545G -n "$rootlv" "$UBUNTU_VG" || return 1
   done
@@ -15296,8 +15381,8 @@ menu_config() {
           --default-item "$(if [[ "$current_type" == SRIOV ]]; then echo 1; else echo 2; fi)" \
           --menu "Select Cluster Interface Type:\n\nCurrent: ${current_type}\n\n⚠️  Changing mode requires STEP 03 re-execution" \
           12 70 2 \
-          "2" "Bridge (Linux Bridge)" \
           "1" "SR-IOV (Virtual Function Passthrough)" \
+          "2" "Bridge (Linux Bridge)" \
           3>&1 1>&2 2>&3)
         local type_rc=$?
         set -e
@@ -15779,7 +15864,7 @@ menu_select_step_and_run() {
 
       # STEP 06 always includes SR-IOV driver installation + NTPsec
       if [[ "${step_id}" == "06_ntpsec" ]]; then
-        step_name="Verify selected NIC driver and configure NTPsec"
+        step_name="Configure SR-IOV drivers (iavf/i40evf) + NTPsec"
       fi
 
       if [[ "${LAST_COMPLETED_STEP}" == "${step_id}" ]]; then
@@ -15850,7 +15935,7 @@ menu_auto_continue_from_state() {
   # STEP 06 always includes SR-IOV driver installation + NTPsec
   local next_step_id="${STEP_IDS[$next_idx]}"
   if [[ "${next_step_id}" == "06_ntpsec" ]]; then
-    next_step_name="Verify selected NIC driver and configure NTPsec"
+    next_step_name="Configure SR-IOV drivers (iavf/i40evf) + NTPsec"
   fi
 
   # Calculate dialog size dynamically for yesno
@@ -16396,7 +16481,7 @@ main_menu() {
           "1" "Auto execute all steps (continue from next step based on current state)" \
           "2" "Select and run specific step only" \
           "3" "Configuration (DRY_RUN, DP_VERSION, etc.)" \
-          "4" "Full configuration validation (read-only)" \
+          "4" "Full configuration validation" \
           "5" "Script usage guide" \
           "7" "Rename Existing VM" \
           "6" "Exit" \

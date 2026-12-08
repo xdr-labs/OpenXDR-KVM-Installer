@@ -64,16 +64,16 @@ STEP_IDS=(
 
 # STEP Names (descriptions displayed in UI)
 STEP_NAMES=(
-  "Select hardware and network interfaces"
-  "Install the host kernel"
-  "Configure host networking"
-  "Install KVM and libvirt"
-  "Configure kernel tuning"
-  "Install libvirt hooks and configure time synchronization"
-  "Prepare Sensor storage and deployment images"
-  "Deploy the Sensor VM"
-  "Configure SPAN interfaces and CPU affinity"
-  "Install the Appliance CLI"
+  "Hardware / NIC / CPU / Memory / SPAN NIC Selection"
+  "HWE Kernel Installation"
+  "NIC Name/ifupdown Switch and Network Configuration"
+  "KVM / Libvirt Installation and Basic Configuration"
+  "Kernel Parameters / KSM / Swap Tuning"
+  "libvirt hooks Installation + NTPsec"
+  "Sensor LV Creation + Image/Script Download"
+  "Sensor VM Deployment"
+  "Sensor VM Network & SPAN Interface Configuration"
+  "Install DP Appliance CLI package"
 )
 
 NUM_STEPS=${#STEP_IDS[@]}
@@ -209,8 +209,20 @@ run_cmd() {
 }
 
 run_cmd_linkscan() {
-  # A stored STEP01_LINK_SCAN_REAL=1 never overrides simulation mode.
-  run_cmd "$@"
+  local cmd="$*"
+  if [[ "${DRY_RUN:-1}" == 1 && "${STEP01_LINK_SCAN_REAL:-1}" == 1 ]]; then
+    # Preserve STEP01's original temporary physical link-scan exception.
+    # No other command may bypass simulation through this helper.
+    if [[ "$cmd" =~ ^sudo\ ip\ link\ set\ [A-Za-z0-9_.:-]+\ (up|down)$ ]]; then
+      local DRY_RUN=0
+      log "[RUN-LINKSCAN] $cmd"
+      run_cmd "$cmd"
+      return $?
+    fi
+    log '[ERROR] Invalid STEP01 link-scan command.'
+    return 1
+  fi
+  run_cmd "$cmd"
 }
 
 # Pure preflight: never remove a VG that spans an unselected PV or the root VG.
@@ -9873,13 +9885,13 @@ main_menu() {
     choice=$(whiptail --title "XDR Sensor Installer Main Menu" \
                       --menu "${centered_msg}" \
                       "${menu_height}" "${menu_width}" "${menu_list_height}" \
-                      "1" "Continue installation" \
-                      "2" "Run a selected step" \
-                      "3" "Configure installer settings" \
-                      "4" "Full configuration validation (read-only)" \
-                      "5" "View the installation guide" \
-                      "6" "View the installation log" \
-                      "7" "Exit the installer" \
+                      "1" "Auto execute all steps (continue from next step based on current state)" \
+                      "2" "Select and run specific step only" \
+                      "3" "Configuration (DRY_RUN, etc.)" \
+                      "4" "Full configuration validation" \
+                      "5" "Script usage guide" \
+                      "6" "View log" \
+                      "7" "Exit" \
                       3>&1 1>&2 2>&3) || {
       # ESC or Cancel pressed - exit code is non-zero
       # Continue loop instead of exiting

@@ -20,6 +20,10 @@ All current logic, defaults, UI text, and operational flow are intentional.
   - DP Appliance CLI installation
   - Optional fresh-install MinIO S3 backup storage
 - This script is **stateful**, **re-runnable**, and **menu-driven**.
+- Preserve the existing user-facing installation contract: menu labels, STEP order, prompts, defaults and provisioning flow. Change only owner-requested functionality, hardware compatibility, verification and concrete defects. No unsolicited workflow or policy redesign.
+- Intel CPU hosts support Intel (i40e/ice) and Broadcom (bnxt_en) NICs. Configuration alone selects Bridge/SR-IOV. STEP 03 applies STEP 01 hardware identities and the saved mode. STEP 06 uses native PF drivers; Intel VF driver installation applies only where needed on Intel SR-IOV; Broadcom never uses Intel VF builds. Bridge must not create VFs.
+- STEP 07 requires sufficient OS VG capacity for both 545 GiB root LVs, counting the exact target LVs that will be reset. Insufficient capacity is an error before deletion; do not create OS partitions, extend the OS VG, or shrink the OS LV automatically. Retain the original all-free-extent data stripe allocation.
+
 - It must remain usable as a standalone installer without dependencies on
   Sensor installers.
 
@@ -81,7 +85,8 @@ All current logic, defaults, UI text, and operational flow are intentional.
   - Commands must be printed
   - UI confirmation must still be shown
   - STEP is still marked as DONE (simulation success)
-- DRY_RUN logic must never be removed or bypassed.
+- STEP 01 retains its original physical link-detection exception: STEP01_LINK_SCAN_REAL=1 permits only the existing temporary NIC up/down scan and cleanup; 0 disables it. No storage, VM, network configuration, or reboot commands may bypass DRY_RUN.
+- DRY_RUN logic must never be removed or bypassed outside that existing scan exception.
 
 ---
 
