@@ -5060,6 +5060,7 @@ step_05_kernel_tuning() {
   # XDR Installer kernel tuning (PDF this can)
   # [cite_start]IPv4   activate [cite: 53-57]
   net.ipv4.ip_forward = 1
+  net.ipv4.conf.all.ignore_routes_with_linkdown = 1
 
   # Memory   (OOM not - not )
   vm.min_free_kbytes = 1048576
@@ -5072,7 +5073,13 @@ step_05_kernel_tuning() {
       echo "${sysctl_params}" >> /etc/sysctl.conf
       log "Added kernel parameters to /etc/sysctl.conf"
     else
-      log "Kernel parameters already exist in /etc/sysctl.conf -> skipping"
+      # Keep existing tuning settings; repair only the disconnected-route policy.
+      if grep -Eq '^[[:space:]]*net\.ipv4\.conf\.all\.ignore_routes_with_linkdown[[:space:]]*=' /etc/sysctl.conf; then
+        sed -i -E 's/^([[:space:]]*net\.ipv4\.conf\.all\.ignore_routes_with_linkdown[[:space:]]*=[[:space:]]*).*/\11/' /etc/sysctl.conf || return $?
+      else
+        printf '\nnet.ipv4.conf.all.ignore_routes_with_linkdown = 1\n' >> /etc/sysctl.conf || return $?
+      fi
+      log "Kernel parameters already exist in /etc/sysctl.conf; linkdown route policy updated"
     fi
   fi
 
@@ -5190,6 +5197,7 @@ step_05_kernel_tuning() {
       echo "  2. Kernel Parameters:"
       echo "     - /etc/sysctl.conf would be updated"
       echo "     - net.ipv4.ip_forward = 1"
+      echo "     - net.ipv4.conf.all.ignore_routes_with_linkdown = 1"
       echo "     - vm.min_free_kbytes = 1048576"
       echo "     - sysctl -p would be executed"
       echo
@@ -5230,6 +5238,7 @@ step_05_kernel_tuning() {
       echo "  • Kernel Parameter Tuning: Completed"
       echo "    - /etc/sysctl.conf: updated"
       echo "    - net.ipv4.ip_forward = 1"
+      echo "    - net.ipv4.conf.all.ignore_routes_with_linkdown = 1"
       echo "    - vm.min_free_kbytes = 1048576"
       echo "    - sysctl -p: executed"
       echo

@@ -44,6 +44,34 @@ dp = contents["DP-Installer.sh"]
 aio = contents["AIO-Sensor-Installer.sh"]
 sensor = contents["Sensor-Installer.sh"]
 
+# STEP 05 must ignore disconnected hostmgmt routes on fresh installs and
+# reruns without modifying unrelated sysctl entries or performing DRY_RUN writes.
+sensor05 = fn(sensor, "step_05_kernel_tuning")
+tuning = sensor05[sensor05.index('  local sysctl_params='):sensor05.index('  # 3) KSM disable')]
+key = "net.ipv4.conf.all.ignore_routes_with_linkdown"
+with tempfile.TemporaryDirectory(prefix="sensor-linkdown-") as d:
+    cfg = Path(d) / "sysctl.conf"
+    script = 'log(){ :; }\nrun_cmd(){ :; }\ntune(){\n' + tuning.replace("/etc/sysctl.conf", str(cfg)) + '\n}\n'
+    for initial in (
+        "# unrelated\nnet.ipv4.conf.all.arp_filter = 0\n",
+        "# XDR Installer kernel tuning\nnet.ipv4.ip_forward = 1\nvm.min_free_kbytes = 1048576\n",
+        "# XDR Installer kernel tuning\n" + key + " = 0\n",
+        "# XDR Installer kernel tuning\n" + key + " = 1\n",
+    ):
+        cfg.write_text(initial)
+        bash(script + "DRY_RUN=1; tune")
+        assert cfg.read_text() == initial, "STEP05 DRY_RUN changed sysctl fixture"
+        bash(script + "DRY_RUN=0; tune")
+        applied = cfg.read_text()
+        values = re.findall(r"(?m)^\s*" + re.escape(key) + r"\s*=\s*(\d+)\s*$", applied)
+        assert values == ["1"], f"STEP05 linkdown setting missing or duplicated: {values}"
+        for line in initial.splitlines():
+            if not line.startswith(key):
+                assert line in applied.splitlines(), f"unrelated setting changed: {line}"
+        bash(script + "DRY_RUN=0; tune")
+        assert cfg.read_text() == applied, "STEP05 rerun is not idempotent"
+print("PASS Sensor STEP05 linkdown routing: fresh, existing, stale, DRY_RUN, idempotence")
+
 bash(fn(dp, "dp_partition_path") + """
 [[ $(dp_partition_path /dev/sda) == /dev/sda1 ]]
 [[ $(dp_partition_path /dev/nvme0n1) == /dev/nvme0n1p1 ]]
